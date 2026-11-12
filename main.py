@@ -69,14 +69,15 @@ def clean_html(raw_html):
 def determine_schedule_time(france_now):
     """
     Run only during the first 30 minutes after one of the three
-    France-local publishing slots.
-    Returns (schedule_timestamp, window_start_france, window_end_france)
+    France-local publishing slots with exact news windows:
+    - 08:00 -> Yesterday 18:00 to Today 08:00
+    - 12:30 -> Today 07:00 to Today 12:30
+    - 19:00 -> Today 12:30 to Today 19:00
     """
-    # (slot_hour, slot_min, start_day_offset, start_hour, start_min, end_hour, end_min)
     slots = [
-        (8, 0, -1, 18, 0, 8, 0),    # 08:00 -> Yesterday 18:00 to Today 08:00
-        (12, 30, 0, 7, 0, 12, 30),  # 12:30 -> Today 07:00 to Today 12:30
-        (19, 0, 0, 12, 30, 19, 0),  # 19:00 -> Today 12:30 to Today 19:00
+        (8, 0, -1, 18, 0, 8, 0),
+        (12, 30, 0, 7, 0, 12, 30),
+        (19, 0, 0, 12, 30, 19, 0),
     ]
 
     france_tz = france_now.tzinfo
@@ -256,7 +257,6 @@ def format_post_paragraphs(post_text):
     """
     if not post_text:
         return ""
-    # Strip any trailing hashtags that might accidentally be inside POST
     cleaned = re.sub(r'(?:\s*#[\wÀ-ÿ-]+)+\s*$', '', post_text).strip()
     paragraphs = [p.strip() for p in re.split(r'\n\s*\n|\n', cleaned) if p.strip()]
     return "\n\n".join(paragraphs)
@@ -277,6 +277,11 @@ def wrap_words(text, font, draw, max_width):
     return lines
 
 def add_news_text(image, headline, subtitle, accent_words):
+    """
+    Render a bold French news poster using the exact font style, color, stroke, and shadow settings
+    from the original prompt (very heavy large headline, proportionally larger subtitle, yellow accents,
+    and soft text-shaped black halo/glow).
+    """
     image = image.convert("RGB")
     draw = ImageDraw.Draw(image)
 
@@ -652,7 +657,6 @@ def run_system():
         print("Invalid visual type returned by AI. Halting securely.", flush=True)
         return
 
-    # Combine multi-paragraph description + blank line + hashtags
     facebook_message = f"{post_formatted}\n\n{hashtags_clean}"
 
     img_filename = generate_news_image(
@@ -677,13 +681,13 @@ def run_system():
     fb_result = post_to_facebook(facebook_message, img_filename, schedule_timestamp)
     
     if fb_result:
-        print(f"FB Result Success: {fb_result}")
+        print(f`FB Result Success: {fb_result}`)
         save_posted_link(article['url'])
     else:
         print("Publication failed at Facebook API level.")
     
-    if img_filename and os.path.exists(img_filename): 
-        os.remove(img_filename)
+        if img_filename and os.path.exists(img_filename): 
+            os.remove(img_filename)
 
 if __name__ == "__main__":
     run_system()
