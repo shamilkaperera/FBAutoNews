@@ -2,11 +2,8 @@ name: Facebook Auto News Bot (France Time)
 
 on:
   schedule:
-    # 06:00 UTC = 07:00 France Time (Winter)
     - cron: '0 6 * * *'
-    # 10:30 UTC = 11:30 France Time (Winter)
     - cron: '30 10 * * *'
-    # 17:00 UTC = 18:00 France Time (Winter)
     - cron: '0 17 * * *'
   workflow_dispatch:
 
@@ -24,7 +21,8 @@ jobs:
 
       - name: Install Dependencies
         run: |
-          pip install requests beautifulsoup4 opencv-python-headless numpy feedparser openai pytz
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
 
       - name: Run Python Script
         env:
