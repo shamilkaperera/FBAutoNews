@@ -2,11 +2,11 @@ name: Facebook Auto News Bot (France Time)
 
 on:
   schedule:
-    # 06:00 UTC = 07:00 France Time
+    # 06:00 UTC = 07:00 France Time (Winter)
     - cron: '0 6 * * *'
-    # 10:30 UTC = 11:30 France Time
+    # 10:30 UTC = 11:30 France Time (Winter)
     - cron: '30 10 * * *'
-    # 17:00 UTC = 18:00 France Time
+    # 17:00 UTC = 18:00 France Time (Winter)
     - cron: '0 17 * * *'
   workflow_dispatch:
 
@@ -31,4 +31,5 @@ jobs:
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
           FB_ACCESS_TOKEN: ${{ secrets.FB_ACCESS_TOKEN }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          EVENT_NAME: ${{ github.event_name }}
         run: python main.py
