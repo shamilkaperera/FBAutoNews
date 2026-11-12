@@ -113,9 +113,8 @@ def check_for_human_face(article_url):
     except: return "GENERATE"
 
 def process_with_openai(article, image_status):
-    print("Generating detailed text with OpenAI GPT-4o-mini...", flush=True)
+    print("Generating detailed text with gpt-6-luna...", flush=True)
     
-    # දිගු විස්තරාත්මක පෝස්ට් විලාසය (Detailed news format)
     text_prompt = (
         f"You are a professional French news journalist. Read the news article carefully:\n"
         f"Title: {article['title']}\n"
@@ -130,7 +129,7 @@ def process_with_openai(article, image_status):
 
     try:
         response = client.chat.completions.create(
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
             messages=[{"role": "user", "content": text_prompt}],
             max_tokens=350
         )
@@ -145,10 +144,10 @@ def process_with_openai(article, image_status):
         if line.startswith('HEADLINE:'): headline = line.replace('HEADLINE:', '').strip()
         if line.startswith('SUBTITLE:'): subtitle = line.replace('SUBTITLE:', '').strip()
 
-    print("Generating Image with DALL-E 3...", flush=True)
+    print("Generating Image with gpt-image-2.6-sunburst...", flush=True)
     
     image_prompt = (
-        "Aspect Ratio: 3:4 (vertical). Background: Solid pure black (#000000), no gradients. "
+        "Aspect Ratio: 3:4. Background: Solid pure black (#000000), no gradients. "
         "Text Placement: Bottom-left quadrant, left-aligned, generous negative space. "
         f'Headline to write: "{headline}" (Write strictly in pure white, select 2-4 key words to be in one accent color like yellow). '
         f'Subtitle directly below: "{subtitle}" (White text). '
@@ -164,11 +163,12 @@ def process_with_openai(article, image_status):
     img_success = False
 
     try:
+        # Quality: medium සහ Dimensions: 1086x1448 ලෙස සකසා ඇත
         img_response = client.images.generate(
-            model="dall-e-3",
+            model="gpt-image-2.6-sunburst",
             prompt=image_prompt,
-            size="1024x1792",
-            quality="standard",
+            size="1086x1448",
+            quality="medium",
             n=1,
         )
         image_url = img_response.data[0].url
@@ -177,7 +177,7 @@ def process_with_openai(article, image_status):
             f.write(img_data)
         img_success = True
     except Exception as e:
-        print(f"DALL-E Error: {e}", flush=True)
+        print(f"Image Generation Error: {e}", flush=True)
 
     if not img_success and image_status != "GENERATE":
         try:
