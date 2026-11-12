@@ -2,6 +2,7 @@ requests
 beautifulsoup4
 opencv-python-headless==4.8.1.78
 numpy<2.0.0
+Pillow
 feedparser
 openai
 pytz
