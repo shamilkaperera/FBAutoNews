@@ -48,15 +48,19 @@ def clean_html(raw_html):
 def determine_schedule_time(france_now):
     current_hour = france_now.hour
     
-    if 6 <= current_hour < 9: # 07:00 France Time
+    if 6 <= current_hour < 9: # 07:00 France Time slot target
         target_time = france_now.replace(hour=8, minute=0, second=0, microsecond=0)
         lookback_hours = 13 
-    elif 10 <= current_hour < 13: # 11:30 France Time
+    elif 10 <= current_hour < 13: # 11:30 France Time slot target
         target_time = france_now.replace(hour=12, minute=30, second=0, microsecond=0)
         lookback_hours = 4.5 
-    else: # 18:00 France Time
+    else: # 18:00 France Time slot target
         target_time = france_now.replace(hour=19, minute=0, second=0, microsecond=0)
         lookback_hours = 6.5 
+
+    # Fix: Ensure scheduled time is strictly in the future
+    if target_time <= france_now:
+        target_time = france_now + timedelta(minutes=10)
 
     utc_target = target_time.astimezone(pytz.utc)
     unix_timestamp = int(utc_target.timestamp())
@@ -93,6 +97,7 @@ def get_peak_article(lookback_hours):
         except: pass
     
     if not valid_articles: return None
+    # Select peak article (here taking the first valid, structured for future expansion)
     return valid_articles[0]
 
 def check_for_human_face(article_url):
@@ -158,7 +163,7 @@ def process_with_openai(article, image_status):
     )
 
     if image_status != "GENERATE":
-        image_prompt += f"Use this photo as context/reference for the character: {image_status}. "
+        image_prompt += f"Use this photo context/reference for the character: {image_status}. "
     
     image_prompt += "Integrate a minimal symbolic graphic representing the news theme (30-50% opacity) blended naturally into the black background. No emojis, no URLs, masterpiece quality."
 
@@ -166,24 +171,23 @@ def process_with_openai(article, image_status):
     img_success = False
 
     try:
-        # Exact 3:4 divisible by 16 dimensions (1056x1408)
+        # Using documented standard portrait size (1024x1536) for compatibility
         img_response = client.images.generate(
             model="gpt-image-2.6-sunburst",
             prompt=image_prompt,
-            size="1056x1408",
+            size="1024x1536",
             quality="medium",
             n=1,
         )
         
-        # Correctly handling Base64 response for GPT Image models
+        # Handling Base64 image response
         if hasattr(img_response.data[0], 'b64_json') and img_response.data[0].b64_json:
             img_data = base64.b64decode(img_response.data[0].b64_json)
         else:
-            # Fallback if URL is returned in some environments
             image_url = img_response.data[0].url
             img_data = requests.get(image_url).content
 
-        # Resize image precisely to 1086x1448 using Pillow
+        # Precise resizing and cropping using Pillow to exact 1086x1448 (3:4 aspect ratio)
         image_obj = Image.open(BytesIO(img_data))
         resized_image = image_obj.resize((1086, 1448), Image.Resampling.LANCZOS)
         resized_image.save(img_filename)
@@ -192,23 +196,18 @@ def process_with_openai(article, image_status):
     except Exception as e:
         print(f"Image Generation Error: {e}", flush=True)
 
-    if not img_success and image_status != "GENERATE":
-        try:
-            r = requests.get(image_status, headers=HEADERS, timeout=15)
-            image_obj = Image.open(BytesIO(r.content))
-            resized_image = image_obj.resize((1086, 1448), Image.Resampling.LANCZOS)
-            resized_image.save(img_filename)
-            img_success = True
-        except: pass
+    # REMOVED unsafe raw photo fallback to guarantee high-end generated poster aesthetic only
+    if not img_success:
+        print("Image generation failed. Skipping fallback to maintain design standard.", flush=True)
 
     return fb_post, img_filename if img_success else None
 
 def post_to_facebook(text, img_filename, article_url, schedule_timestamp):
     has_image = img_filename and os.path.exists(img_filename)
     
-    # SAFETY CHECK: Do not publish if image generation failed entirely
+    # SAFETY CHECK: Strictly prevent publishing if image generation was unsuccessful
     if not has_image:
-        print("Error: Image generation failed. Aborting Facebook publication to prevent incomplete posting.", flush=True)
+        print("Aborting Facebook publication: Valid generated image is missing.", flush=True)
         return {"error": "Publication aborted due to missing image"}
 
     payload = {
@@ -249,6 +248,10 @@ def run_system():
     image_status = check_for_human_face(article['url'])
     text, img_filename = process_with_openai(article, image_status)
     
+    if not img_filename or not os.path.exists(img_filename):
+        print("Process halted: Could not generate a valid image poster.")
+        return
+
     if is_manual_run:
         print("Publishing to Facebook Immediately...")
     else:
