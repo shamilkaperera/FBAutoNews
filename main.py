@@ -509,6 +509,7 @@ def generate_news_image(article_url, visual_type, visual_scene, person_name, hea
     prompt = f"""
     Create a premium French news social-media graphic.
     FORMAT: Portrait 3:4 composition. Professional editorial news artwork.
+    COMPOSITION LAYOUT: Position the main subject, focal point, and core visual elements entirely within the UPPER and MIDDLE sections (top 70%) of the frame. Keep the LOWER 30% of the composition clear, dark, or uncluttered so text overlays do not cover any key objects.
     BACKGROUND: Solid pure black (#000000). No gradients, no textures, no particles.
     {subject_instruction}
     SYMBOLIC ELEMENT: {visual_scene}
@@ -686,8 +687,8 @@ def run_system():
     else:
         print("Publication failed at Facebook API level.")
     
-    if img_filename and os.path.exists(img_filename): 
-        os.remove(img_filename)
+        if img_filename and os.path.exists(img_filename): 
+            os.remove(img_filename)
 
 if __name__ == "__main__":
     run_system()
