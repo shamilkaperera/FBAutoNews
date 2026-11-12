@@ -287,7 +287,7 @@ def add_news_text(image, headline, subtitle, accent_words):
 
 def process_with_openai(article):
     print("Generating French post text and visual planning...", flush=True)
-    
+
     text_prompt = (
         f"You are a professional French senior news journalist. Read and analyze the news article content below:\n"
         f"Title: {article['title']}\n"
@@ -317,23 +317,43 @@ def process_with_openai(article):
     )
 
     try:
-        # GPT-6 models use the Responses API.
-        # This remains ONE text-generation request per post.
+        # Exactly ONE text-generation API request per post.
         response = client.responses.create(
             model=TEXT_MODEL,
             input=text_prompt,
-            max_output_tokens=600
+            max_output_tokens=1200
         )
-        output_text = response.output_text
+
+        # First use the SDK's convenience property.
+        output_text = (getattr(response, "output_text", None) or "").strip()
+
+        # If it is empty, inspect the same response object; this makes NO extra API call.
         if not output_text:
-            print("CRITICAL OpenAI Text API Error: Responses API returned empty output.", flush=True)
+            extracted_parts = []
+            for item in (getattr(response, "output", None) or []):
+                for content in (getattr(item, "content", None) or []):
+                    content_type = getattr(content, "type", "")
+                    content_text = getattr(content, "text", None)
+                    if content_type in ("output_text", "text") and content_text:
+                        extracted_parts.append(content_text)
+                    elif content_type == "refusal" and content_text:
+                        print(f"OpenAI refusal: {content_text}", flush=True)
+            output_text = "\n".join(extracted_parts).strip()
+
+        if not output_text:
+            print("CRITICAL: OpenAI returned no usable text.", flush=True)
+            print(f"Response ID: {getattr(response, 'id', 'unavailable')}", flush=True)
+            print(f"Response status: {getattr(response, 'status', 'unavailable')}", flush=True)
+            print(f"Incomplete details: {getattr(response, 'incomplete_details', None)}", flush=True)
+            print(f"Output item types: {[getattr(item, 'type', 'unknown') for item in (getattr(response, 'output', None) or [])]}", flush=True)
+            print(f"Usage: {getattr(response, 'usage', None)}", flush=True)
             return None
+
+        return output_text
+
     except Exception as e:
-        # Print the actual API error (status, code and message) for diagnosis.
         print(f"CRITICAL OpenAI Text API Error: {type(e).__name__}: {e}", flush=True)
         return None
-
-    return output_text
 
 def generate_news_image(article_url, visual_type, visual_scene, person_name, headline, subtitle, accent_words):
     reference_image = None
