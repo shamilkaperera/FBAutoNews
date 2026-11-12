@@ -190,9 +190,46 @@ def get_person_reference(image_url):
         return None
 
 def parse_field(text, field):
-    pattern = rf"(?ims)^\s*{re.escape(field)}\s*:\s*(.*?)(?=^\s*[A-Z_]+\s*:|\Z)"
-    match = re.search(pattern, text)
-    return match.group(1).strip() if match else ""
+    """
+    Extract a named section from the AI response.
+    Accepts plain labels and common Markdown variants such as **POST:**.
+    """
+    fields = {
+        "POST", "HEADLINE", "SUBTITLE", "VISUAL_TYPE",
+        "PERSON_NAME", "VISUAL_SCENE", "ACCENT_WORDS"
+    }
+    if field not in fields or not text:
+        return ""
+
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    collected = []
+    active = False
+
+    # Accept: POST:, **POST:**, **POST**:, POST: text
+    label_re = re.compile(
+        r"^\s*[*_`#>-]*\s*(POST|HEADLINE|SUBTITLE|VISUAL_TYPE|"
+        r"PERSON_NAME|VISUAL_SCENE|ACCENT_WORDS)"
+        r"(?:\s*:\s*[*_`]*|\s*[*_`]*\s*:\s*|\s*[*_`]*\s*)(.*)$",
+        re.IGNORECASE
+    )
+
+    for line in lines:
+        match = label_re.match(line)
+        if match:
+            current_label = match.group(1).upper()
+            if active and current_label != field:
+                break
+            if current_label == field:
+                active = True
+                inline_value = match.group(2).strip()
+                if inline_value:
+                    collected.append(inline_value)
+                continue
+            active = False
+        elif active:
+            collected.append(line)
+
+    return "\n".join(collected).strip().strip("`").strip()
 
 def wrap_words(text, font, draw, max_width):
     words = text.split()
@@ -503,8 +540,23 @@ def run_system():
     headline = parse_field(ai_output, "HEADLINE")
     subtitle = parse_field(ai_output, "SUBTITLE")
 
-    if not all([post, headline, subtitle, visual_type, visual_scene, accent_words]):
-        print("Incomplete AI text response fields parsed. Halting securely.", flush=True)
+    required_fields = {
+        "POST": post,
+        "HEADLINE": headline,
+        "SUBTITLE": subtitle,
+        "VISUAL_TYPE": visual_type,
+        "VISUAL_SCENE": visual_scene,
+        "ACCENT_WORDS": accent_words,
+    }
+    missing_fields = [name for name, value in required_fields.items() if not value.strip()]
+    if missing_fields:
+        print(
+            "Incomplete AI text response. Missing/unparsed fields: "
+            + ", ".join(missing_fields),
+            flush=True
+        )
+        print("AI response (first 2500 characters) for diagnosis:", flush=True)
+        print(ai_output[:2500], flush=True)
         return
 
     if visual_type.upper() not in ("PERSON", "CONCEPT"):
