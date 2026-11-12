@@ -1,110 +1,96 @@
+import os
+import re
+import cv2
+import numpy as np
+import requests
+import base64
+import random
+import socket
+import time
+import calendar
+import feedparser
+import pytz
+from datetime import datetime, timedelta
+from io import BytesIO
+from PIL import Image, ImageOps, ImageDraw, ImageFont
+from bs4 import BeautifulSoup
+from openai import OpenAI
 
-def post_to_facebook(text, img_filename, schedule_timestamp):
-    if not img_filename or not os.path.exists(img_filename):
-        print("Aborting Facebook publication: Image file missing.", flush=True)
-        return None
+socket.setdefaulttimeout(30)
+HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'}
 
-    payload = {
-        'message': text,
-        'access_token': FB_ACCESS_TOKEN
-    }
-    
-    if schedule_timestamp:
-        payload['published'] = 'false'
-        payload['scheduled_publish_time'] = schedule_timestamp
-    else:
-        payload['published'] = 'true'
-            
-    fb_url = f"https://graph.facebook.com/{FB_GRAPH_VERSION}/{FB_PAGE_ID}/photos"
-    
-    try:
-        with open(img_filename, 'rb') as f:
-            response = requests.post(fb_url, data=payload, files={'source': f}, timeout=30)
-            
-        try:
-            res_json = response.json()
-        except ValueError:
-            res_json = {"raw_response": response.text[:1000]}
-        if response.status_code not in (200, 201) or 'error' in res_json:
-            print(f"Facebook Graph API Error Response: {res_json}", flush=True)
-            return None
-        return res_json
-    except Exception as e:
-        print(f"Facebook Network/API Exception: {e}", flush=True)
-        return None
+# --- API KEYS & ENV ---
+FB_PAGE_ID = os.environ.get("FB_PAGE_ID")
+FB_ACCESS_TOKEN = os.environ.get("FB_ACCESS_TOKEN")
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
+GITHUB_EVENT_NAME = os.environ.get("GITHUB_EVENT_NAME", "")
 
-def run_system():
-    france_tz = pytz.timezone('Europe/Paris')
-    france_now = datetime.now(france_tz)
-    
-    is_manual_run = (GITHUB_EVENT_NAME == "workflow_dispatch")
-    
-    if is_manual_run:
-        print("Manual Test Run detected! Will post immediately.", flush=True)
-        lookback_hours = 6 
-        schedule_timestamp = None 
-    else:
-        schedule_timestamp, lookback_hours = determine_schedule_time(france_now)
-        if schedule_timestamp is None:
-            print("Outside the three France-local publishing windows. No post will be created.")
-            return
-    
-    article = get_best_article(lookback_hours)
-    if not article: 
-        print("No eligible fresh articles found in this window.")
-        return
-        
-    ai_output = process_with_openai(article)
-    if not ai_output:
-        print("Process halted securely: Text generation failed.")
-        return
+if not OPENAI_API_KEY:
+    raise RuntimeError("Missing OPENAI_API_KEY environment variable.")
 
-    visual_type = parse_field(ai_output, "VISUAL_TYPE")
-    person_name = parse_field(ai_output, "PERSON_NAME")
-    visual_scene = parse_field(ai_output, "VISUAL_SCENE")
-    accent_words = parse_field(ai_output, "ACCENT_WORDS")
-    post = parse_field(ai_output, "POST")
-    headline = parse_field(ai_output, "HEADLINE")
-    subtitle = parse_field(ai_output, "SUBTITLE")
+if not FB_PAGE_ID or not FB_ACCESS_TOKEN:
+    raise RuntimeError("Missing FB_PAGE_ID or FB_ACCESS_TOKEN environment variable.")
 
-    if not all([post, headline, subtitle, visual_type, visual_scene, accent_words]):
-        print("Incomplete AI text response fields parsed. Halting securely.", flush=True)
-        return
+client = OpenAI(api_key=OPENAI_API_KEY)
 
-    if visual_type.upper() not in ("PERSON", "CONCEPT"):
-        print("Invalid visual type returned by AI. Halting securely.", flush=True)
-        return
+# --- CONFIGURATIONS ---
+IMAGE_MODEL = "gpt-image-2.6-sunburst"
+TEXT_MODEL = "gpt-6-luna"
+TARGET_SIZE = (1086, 1448)
+ACCENT_COLORS = ["#FF3030", "#FFD400", "#FF9B45", "#39BFFF", "#70DB70"]
+POSTED_LOG_FILE = "posted_links.txt"
+FB_GRAPH_VERSION = os.environ.get("FB_GRAPH_VERSION", "v18.0")
 
-    img_filename = generate_news_image(
-        article_url=article['url'],
-        visual_type=visual_type,
-        visual_scene=visual_scene,
-        person_name=person_name,
-        headline=headline,
-        subtitle=subtitle,
-        accent_words=accent_words
-    )
+# --- DUPLICATE PREVENTION STORAGE ---
+def load_posted_links():
+    if os.path.exists(POSTED_LOG_FILE):
+        with open(POSTED_LOG_FILE, "r") as f:
+            return set(line.strip() for line in f if line.strip())
+    return set()
 
-    if not img_filename or not os.path.exists(img_filename):
-        print("Process halted: Could not generate a valid image poster.")
-        return
+def save_posted_link(url):
+    posted = load_posted_links()
+    posted.add(url.strip())
+    with open(POSTED_LOG_FILE, "w") as f:
+        for link in posted:
+            f.write(link + "\n")
 
-    if is_manual_run:
-        print("Publishing selected news to Facebook immediately...")
-    else:
-        print(f"Scheduling selected news to Facebook for Unix Time: {schedule_timestamp}")
-        
-    fb_result = post_to_facebook(post, img_filename, schedule_timestamp)
-    
-    if fb_result:
-        print(f"FB Result Success: {fb_result}")
-        save_posted_link(article['url'])
-    else:
-        print("Publication failed at Facebook API level.")
-    
-    if img_filename and os.path.exists(img_filename): 
-        os.remove(img_filename)
+# --- SAFE FACE DETECTION SETUP ---
+face_cascade = None
+try:
+    cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+    face_cascade = cv2.CascadeClassifier(cascade_path)
+except Exception as e:
+    print(f"Face Detection init error: {e}", flush=True)
 
-if __name__ == "__main__":
-    run_system()
+def clean_html(raw_html):
+    return re.sub(re.compile('<.*?>'), '', raw_html)
 
+def determine_schedule_time(france_now):
+    """
+    Run only during the first 30 minutes after one of the three
+    France-local publishing slots. GitHub Actions should trigger
+    both UTC possibilities to account for daylight saving time.
+    """
+    slots = [
+        (8, 0, 13),
+        (12, 30, 4.5),
+        (19, 0, 6.5),
+    ]
+
+    for hour, minute, lookback_hours in slots:
+        slot_time = france_now.replace(
+            hour=hour, minute=minute, second=0, microsecond=0
+        )
+        elapsed = (france_now - slot_time).total_seconds()
+
+        if 0 <= elapsed <= 1800:
+            scheduled_time = france_now + timedelta(minutes=10)
+            utc_target = scheduled_time.astimezone(pytz.utc)
+            return int(utc_target.timestamp()), lookback_hours
+
+    return None, None
+
+def get_best_article(lookback_hours):
+    print(f"Fetching and ranking France news for the last {lookback_hours} hours...", flush=True)
+    candidates = []
