@@ -19,6 +19,7 @@ HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 FB_PAGE_ID = os.environ.get("FB_PAGE_ID")
 FB_ACCESS_TOKEN = os.environ.get("FB_ACCESS_TOKEN")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
+EVENT_NAME = os.environ.get("EVENT_NAME", "") # GitHub Event Name
 
 client = OpenAI(api_key=OPENAI_API_KEY)
 
@@ -103,7 +104,6 @@ def check_for_human_face(article_url):
 def process_with_openai(article, image_status):
     print("Generating text with OpenAI GPT-4o-mini...", flush=True)
     
-    # Github highlighting ගැටලුව විසඳීම සඳහා වරහන් භාවිතයෙන් අකුරු එක් කිරීම
     text_prompt = (
         f"You are a French journalist. Read the news:\n"
         f"Title: {article['title']}\n"
@@ -133,7 +133,6 @@ def process_with_openai(article, image_status):
 
     print("Generating Image with DALL-E 3...", flush=True)
     
-    # Github highlighting ගැටලුව විසඳීම සඳහා වරහන් භාවිතයෙන් අකුරු එක් කිරීම
     image_prompt = (
         "Aspect Ratio: 3:4 (vertical). Background: Solid pure black (#000000), no gradients. "
         "Text Placement: Bottom-left quadrant, left-aligned, generous negative space. "
@@ -179,24 +178,26 @@ def process_with_openai(article, image_status):
 def post_to_facebook(text, img_filename, article_url, schedule_timestamp):
     has_image = img_filename and os.path.exists(img_filename)
     
+    payload = {
+        'message': text,
+        'access_token': FB_ACCESS_TOKEN
+    }
+    
+    # schedule_timestamp අගයක් ඇත්නම් Schedule කරයි, නැත්නම් එසැණින් පෝස්ට් කරයි
+    if schedule_timestamp:
+        payload['published'] = 'false'
+        payload['scheduled_publish_time'] = schedule_timestamp
+    else:
+        payload['published'] = 'true'
+        if not has_image:
+            payload['link'] = article_url
+            
     if has_image:
         fb_url = f"https://graph.facebook.com/v18.0/{FB_PAGE_ID}/photos"
-        payload = {
-            'message': text, 
-            'published': 'false', 
-            'scheduled_publish_time': schedule_timestamp,
-            'access_token': FB_ACCESS_TOKEN
-        }
         with open(img_filename, 'rb') as f:
             response = requests.post(fb_url, data=payload, files={'source': f}, timeout=30)
     else:
         fb_url = f"https://graph.facebook.com/v18.0/{FB_PAGE_ID}/feed"
-        payload = {
-            'message': text, 
-            'link': article_url, 
-            'published': 'true', 
-            'access_token': FB_ACCESS_TOKEN
-        }
         response = requests.post(fb_url, data=payload, timeout=30)
         
     return response.json()
@@ -205,7 +206,15 @@ def run_system():
     france_tz = pytz.timezone('Europe/Paris')
     france_now = datetime.now(france_tz)
     
-    schedule_timestamp, lookback_hours = determine_schedule_time(france_now)
+    # කේතය අතින් ධාවනය කළාද යන්න හඳුනාගැනීම (Test Mode)
+    is_manual_run = (EVENT_NAME == "workflow_dispatch")
+    
+    if is_manual_run:
+        print("Manual Test Run detected! Will post immediately.", flush=True)
+        lookback_hours = 6 # පරීක්ෂා කිරීම සඳහා පසුගිය පැය 6 තුළ පුවත් සෙවීම
+        schedule_timestamp = None # None යන්නෙන් එසැණින් පෝස්ට් වන බව කියැවේ
+    else:
+        schedule_timestamp, lookback_hours = determine_schedule_time(france_now)
     
     article = get_peak_article(lookback_hours)
     if not article: 
@@ -215,7 +224,11 @@ def run_system():
     image_status = check_for_human_face(article['url'])
     text, img_filename = process_with_openai(article, image_status)
     
-    print(f"Scheduling to FB for Unix Time: {schedule_timestamp}")
+    if is_manual_run:
+        print("Publishing to Facebook Immediately...")
+    else:
+        print(f"Scheduling to FB for Unix Time: {schedule_timestamp}")
+        
     print(f"FB Result: {post_to_facebook(text, img_filename, article['url'], schedule_timestamp)}")
     
     if img_filename and os.path.exists(img_filename): 
