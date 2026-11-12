@@ -10,6 +10,9 @@ import feedparser
 import socket
 import re
 import pytz
+import base64
+from PIL import Image
+from io import BytesIO
 from openai import OpenAI
 
 socket.setdefaulttimeout(30)
@@ -131,7 +134,7 @@ def process_with_openai(article, image_status):
         response = client.chat.completions.create(
             model="gpt-6-luna",
             messages=[{"role": "user", "content": text_prompt}],
-            max_tokens=350
+            max_completion_tokens=350
         )
         output_text = response.choices[0].message.content
     except Exception as e:
@@ -163,18 +166,28 @@ def process_with_openai(article, image_status):
     img_success = False
 
     try:
-        # Quality: medium සහ Dimensions: 1086x1448 ලෙස සකසා ඇත
+        # Exact 3:4 divisible by 16 dimensions (1056x1408)
         img_response = client.images.generate(
             model="gpt-image-2.6-sunburst",
             prompt=image_prompt,
-            size="1086x1448",
+            size="1056x1408",
             quality="medium",
             n=1,
         )
-        image_url = img_response.data[0].url
-        img_data = requests.get(image_url).content
-        with open(img_filename, 'wb') as f:
-            f.write(img_data)
+        
+        # Correctly handling Base64 response for GPT Image models
+        if hasattr(img_response.data[0], 'b64_json') and img_response.data[0].b64_json:
+            img_data = base64.b64decode(img_response.data[0].b64_json)
+        else:
+            # Fallback if URL is returned in some environments
+            image_url = img_response.data[0].url
+            img_data = requests.get(image_url).content
+
+        # Resize image precisely to 1086x1448 using Pillow
+        image_obj = Image.open(BytesIO(img_data))
+        resized_image = image_obj.resize((1086, 1448), Image.Resampling.LANCZOS)
+        resized_image.save(img_filename)
+        
         img_success = True
     except Exception as e:
         print(f"Image Generation Error: {e}", flush=True)
@@ -182,8 +195,9 @@ def process_with_openai(article, image_status):
     if not img_success and image_status != "GENERATE":
         try:
             r = requests.get(image_status, headers=HEADERS, timeout=15)
-            with open(img_filename, 'wb') as f:
-                f.write(r.content)
+            image_obj = Image.open(BytesIO(r.content))
+            resized_image = image_obj.resize((1086, 1448), Image.Resampling.LANCZOS)
+            resized_image.save(img_filename)
             img_success = True
         except: pass
 
@@ -192,6 +206,11 @@ def process_with_openai(article, image_status):
 def post_to_facebook(text, img_filename, article_url, schedule_timestamp):
     has_image = img_filename and os.path.exists(img_filename)
     
+    # SAFETY CHECK: Do not publish if image generation failed entirely
+    if not has_image:
+        print("Error: Image generation failed. Aborting Facebook publication to prevent incomplete posting.", flush=True)
+        return {"error": "Publication aborted due to missing image"}
+
     payload = {
         'message': text,
         'access_token': FB_ACCESS_TOKEN
@@ -202,16 +221,10 @@ def post_to_facebook(text, img_filename, article_url, schedule_timestamp):
         payload['scheduled_publish_time'] = schedule_timestamp
     else:
         payload['published'] = 'true'
-        if not has_image:
-            payload['link'] = article_url
             
-    if has_image:
-        fb_url = f"https://graph.facebook.com/v18.0/{FB_PAGE_ID}/photos"
-        with open(img_filename, 'rb') as f:
-            response = requests.post(fb_url, data=payload, files={'source': f}, timeout=30)
-    else:
-        fb_url = f"https://graph.facebook.com/v18.0/{FB_PAGE_ID}/feed"
-        response = requests.post(fb_url, data=payload, timeout=30)
+    fb_url = f"https://graph.facebook.com/v18.0/{FB_PAGE_ID}/photos"
+    with open(img_filename, 'rb') as f:
+        response = requests.post(fb_url, data=payload, files={'source': f}, timeout=30)
         
     return response.json()
 
