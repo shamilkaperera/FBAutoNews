@@ -1,0 +1,34 @@
+name: Facebook Auto News Bot (France Time)
+
+on:
+  schedule:
+    # 06:00 UTC = 07:00 France Time
+    - cron: '0 6 * * *'
+    # 10:30 UTC = 11:30 France Time
+    - cron: '30 10 * * *'
+    # 17:00 UTC = 18:00 France Time
+    - cron: '0 17 * * *'
+  workflow_dispatch:
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v3
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.10'
+
+      - name: Install Dependencies
+        run: |
+          pip install requests beautifulsoup4 opencv-python-headless numpy feedparser openai pytz
+
+      - name: Run Python Script
+        env:
+          FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
+          FB_ACCESS_TOKEN: ${{ secrets.FB_ACCESS_TOKEN }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: python main.py
