@@ -1,0 +1,225 @@
+import os
+import requests
+from bs4 import BeautifulSoup
+import cv2
+import numpy as np
+from datetime import datetime, timedelta
+import time
+import calendar
+import feedparser
+import socket
+import re
+import pytz
+from openai import OpenAI
+
+socket.setdefaulttimeout(30)
+HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'}
+
+# --- API KEYS ---
+FB_PAGE_ID = os.environ.get("FB_PAGE_ID")
+FB_ACCESS_TOKEN = os.environ.get("FB_ACCESS_TOKEN")
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
+
+client = OpenAI(api_key=OPENAI_API_KEY)
+
+# Face Detection Setup
+cascade_path = 'haarcascade_frontalface_default.xml'
+if not os.path.exists(cascade_path):
+    r = requests.get("https://raw.githubusercontent.com/opencv/opencv/master/data/haarcascades/haarcascade_frontalface_default.xml", timeout=15)
+    with open(cascade_path, 'wb') as f:
+        f.write(r.content)
+face_cascade = cv2.CascadeClassifier(cascade_path)
+
+def clean_html(raw_html):
+    return re.sub(re.compile('<.*?>'), '', raw_html)
+
+def determine_schedule_time(france_now):
+    current_hour = france_now.hour
+    
+    if 6 <= current_hour < 9: # 07:00 France Time
+        target_time = france_now.replace(hour=8, minute=0, second=0, microsecond=0)
+        lookback_hours = 13 
+    elif 10 <= current_hour < 13: # 11:30 France Time
+        target_time = france_now.replace(hour=12, minute=30, second=0, microsecond=0)
+        lookback_hours = 4.5 
+    else: # 18:00 France Time
+        target_time = france_now.replace(hour=19, minute=0, second=0, microsecond=0)
+        lookback_hours = 6.5 
+
+    utc_target = target_time.astimezone(pytz.utc)
+    unix_timestamp = int(utc_target.timestamp())
+    
+    return unix_timestamp, lookback_hours
+
+def get_peak_article(lookback_hours):
+    print(f"Fetching France news for the last {lookback_hours} hours...", flush=True)
+    valid_articles = []
+    current_time = time.time()
+    lookback_seconds = lookback_hours * 3600
+    
+    rss_feeds = [
+        "https://www.francetvinfo.fr/france.rss", 
+        "https://actu.fr/rss.xml",
+        "https://www.bfmtv.com/rss/news-24-7/"
+    ]
+    
+    for feed in rss_feeds:
+        try:
+            feed_req = requests.get(feed, headers=HEADERS, timeout=15)
+            parsed_feed = feedparser.parse(feed_req.content)
+            for entry in parsed_feed.entries:
+                if hasattr(entry, 'published_parsed') and entry.published_parsed:
+                    if (current_time - calendar.timegm(entry.published_parsed)) > lookback_seconds:
+                        continue
+                link = entry.link.lower()
+                if 'podcast' not in link and '/monde/' not in link and '/international/' not in link:
+                    valid_articles.append({
+                        'url': entry.link,
+                        'title': entry.get('title', ''),
+                        'summary': clean_html(entry.get('summary', ''))
+                    })
+        except: pass
+    
+    if not valid_articles: return None
+    return valid_articles[0]
+
+def check_for_human_face(article_url):
+    try:
+        res = requests.get(article_url, headers=HEADERS, timeout=15)
+        soup = BeautifulSoup(res.text, 'html.parser')
+        og_image = soup.find('meta', property='og:image')
+        if not og_image: return "GENERATE"
+        
+        img_url = og_image['content']
+        img_resp = requests.get(img_url, headers=HEADERS, timeout=15)
+        image_array = np.asarray(bytearray(img_resp.content), dtype="uint8")
+        img = cv2.imdecode(image_array, cv2.IMREAD_COLOR)
+        
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        faces = face_cascade.detectMultiScale(gray, 1.1, 4)
+        return img_url if len(faces) > 0 else "GENERATE"
+    except: return "GENERATE"
+
+def process_with_openai(article, image_status):
+    print("Generating text with OpenAI GPT-4o-mini...", flush=True)
+    
+    # Github highlighting ගැටලුව විසඳීම සඳහා වරහන් භාවිතයෙන් අකුරු එක් කිරීම
+    text_prompt = (
+        f"You are a French journalist. Read the news:\n"
+        f"Title: {article['title']}\n"
+        f"Summary: {article['summary']}\n\n"
+        "Provide output EXACTLY in this format, nothing else:\n"
+        "POST: [A factual Facebook post description and hashtags in French. NO emojis.]\n"
+        "HEADLINE: [Short 8-14 words headline in French]\n"
+        "SUBTITLE: [Short subtitle in French]"
+    )
+
+    try:
+        response = client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": text_prompt}],
+            max_tokens=250
+        )
+        output_text = response.choices[0].message.content
+    except Exception as e:
+        print(f"OpenAI Text error: {e}", flush=True)
+        output_text = f"POST: Actualité en direct.\nHEADLINE: {article['title'][:50]}\nSUBTITLE: L'information"
+
+    fb_post, headline, subtitle = output_text, article['title'][:50], "L'information"
+    for line in output_text.split('\n'):
+        if line.startswith('POST:'): fb_post = line.replace('POST:', '').strip()
+        if line.startswith('HEADLINE:'): headline = line.replace('HEADLINE:', '').strip()
+        if line.startswith('SUBTITLE:'): subtitle = line.replace('SUBTITLE:', '').strip()
+
+    print("Generating Image with DALL-E 3...", flush=True)
+    
+    # Github highlighting ගැටලුව විසඳීම සඳහා වරහන් භාවිතයෙන් අකුරු එක් කිරීම
+    image_prompt = (
+        "Aspect Ratio: 3:4 (vertical). Background: Solid pure black (#000000), no gradients. "
+        "Text Placement: Bottom-left quadrant, left-aligned, generous negative space. "
+        f'Headline to write: "{headline}" (Write strictly in pure white, select 2-4 key words to be in one accent color like yellow). '
+        f'Subtitle directly below: "{subtitle}" (White text). '
+        "Main Subject: Cinematic news portrait. "
+    )
+
+    if image_status != "GENERATE":
+        image_prompt += f"Use this photo as context/reference for the character: {image_status}. "
+    
+    image_prompt += "Integrate a minimal symbolic graphic representing the news theme (30-50% opacity) blended naturally into the black background. No emojis, no URLs, masterpiece quality."
+
+    img_filename = "generated_news_img.png"
+    img_success = False
+
+    try:
+        img_response = client.images.generate(
+            model="dall-e-3",
+            prompt=image_prompt,
+            size="1024x1792",
+            quality="standard",
+            n=1,
+        )
+        image_url = img_response.data[0].url
+        img_data = requests.get(image_url).content
+        with open(img_filename, 'wb') as f:
+            f.write(img_data)
+        img_success = True
+    except Exception as e:
+        print(f"DALL-E Error: {e}", flush=True)
+
+    if not img_success and image_status != "GENERATE":
+        try:
+            r = requests.get(image_status, headers=HEADERS, timeout=15)
+            with open(img_filename, 'wb') as f:
+                f.write(r.content)
+            img_success = True
+        except: pass
+
+    return fb_post, img_filename if img_success else None
+
+def post_to_facebook(text, img_filename, article_url, schedule_timestamp):
+    has_image = img_filename and os.path.exists(img_filename)
+    
+    if has_image:
+        fb_url = f"https://graph.facebook.com/v18.0/{FB_PAGE_ID}/photos"
+        payload = {
+            'message': text, 
+            'published': 'false', 
+            'scheduled_publish_time': schedule_timestamp,
+            'access_token': FB_ACCESS_TOKEN
+        }
+        with open(img_filename, 'rb') as f:
+            response = requests.post(fb_url, data=payload, files={'source': f}, timeout=30)
+    else:
+        fb_url = f"https://graph.facebook.com/v18.0/{FB_PAGE_ID}/feed"
+        payload = {
+            'message': text, 
+            'link': article_url, 
+            'published': 'true', 
+            'access_token': FB_ACCESS_TOKEN
+        }
+        response = requests.post(fb_url, data=payload, timeout=30)
+        
+    return response.json()
+
+def run_system():
+    france_tz = pytz.timezone('Europe/Paris')
+    france_now = datetime.now(france_tz)
+    
+    schedule_timestamp, lookback_hours = determine_schedule_time(france_now)
+    
+    article = get_peak_article(lookback_hours)
+    if not article: 
+        print("No articles found in this window.")
+        return
+        
+    image_status = check_for_human_face(article['url'])
+    text, img_filename = process_with_openai(article, image_status)
+    
+    print(f"Scheduling to FB for Unix Time: {schedule_timestamp}")
+    print(f"FB Result: {post_to_facebook(text, img_filename, article['url'], schedule_timestamp)}")
+    
+    if img_filename and os.path.exists(img_filename): 
+        os.remove(img_filename)
+
+if __name__ == "__main__":
+    run_system()
