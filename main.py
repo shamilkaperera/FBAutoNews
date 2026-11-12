@@ -19,17 +19,25 @@ HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 FB_PAGE_ID = os.environ.get("FB_PAGE_ID")
 FB_ACCESS_TOKEN = os.environ.get("FB_ACCESS_TOKEN")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
-EVENT_NAME = os.environ.get("EVENT_NAME", "") # GitHub Event Name
+EVENT_NAME = os.environ.get("EVENT_NAME", "")
 
 client = OpenAI(api_key=OPENAI_API_KEY)
 
-# Face Detection Setup
-cascade_path = 'haarcascade_frontalface_default.xml'
-if not os.path.exists(cascade_path):
-    r = requests.get("https://raw.githubusercontent.com/opencv/opencv/master/data/haarcascades/haarcascade_frontalface_default.xml", timeout=15)
-    with open(cascade_path, 'wb') as f:
-        f.write(r.content)
-face_cascade = cv2.CascadeClassifier(cascade_path)
+# --- SAFE FACE DETECTION SETUP ---
+face_cascade = None
+try:
+    cascade_path = 'haarcascade_frontalface_default.xml'
+    if not os.path.exists(cascade_path):
+        r = requests.get("https://raw.githubusercontent.com/opencv/opencv/master/data/haarcascades/haarcascade_frontalface_default.xml", timeout=15)
+        with open(cascade_path, 'wb') as f:
+            f.write(r.content)
+            
+    if hasattr(cv2, 'CascadeClassifier'):
+        face_cascade = cv2.CascadeClassifier(cascade_path)
+    else:
+        print("OpenCV loaded but CascadeClassifier is missing. Fallback to GENERATE.", flush=True)
+except Exception as e:
+    print(f"Face Detection init error: {e}", flush=True)
 
 def clean_html(raw_html):
     return re.sub(re.compile('<.*?>'), '', raw_html)
@@ -85,6 +93,9 @@ def get_peak_article(lookback_hours):
     return valid_articles[0]
 
 def check_for_human_face(article_url):
+    if face_cascade is None:
+        return "GENERATE"
+        
     try:
         res = requests.get(article_url, headers=HEADERS, timeout=15)
         soup = BeautifulSoup(res.text, 'html.parser')
@@ -102,28 +113,31 @@ def check_for_human_face(article_url):
     except: return "GENERATE"
 
 def process_with_openai(article, image_status):
-    print("Generating text with OpenAI GPT-4o-mini...", flush=True)
+    print("Generating detailed text with OpenAI GPT-4o-mini...", flush=True)
     
+    # දිගු විස්තරාත්මක පෝස්ට් විලාසය (Detailed news format)
     text_prompt = (
-        f"You are a French journalist. Read the news:\n"
+        f"You are a professional French news journalist. Read the news article carefully:\n"
         f"Title: {article['title']}\n"
         f"Summary: {article['summary']}\n\n"
+        "Write a detailed, engaging, and professional Facebook post in French, similar to a high-end news page style (4 to 5 sentences long, explaining the context, details, and impact). "
+        "Also include relevant professional hashtags at the end.\n\n"
         "Provide output EXACTLY in this format, nothing else:\n"
-        "POST: [A factual Facebook post description and hashtags in French. NO emojis.]\n"
-        "HEADLINE: [Short 8-14 words headline in French]\n"
-        "SUBTITLE: [Short subtitle in French]"
+        "POST: [Your detailed multi-sentence French text and hashtags here. NO emojis.]\n"
+        "HEADLINE: [Short 8-14 words headline in French for the image]\n"
+        "SUBTITLE: [Short subtitle in French for the image]"
     )
 
     try:
         response = client.chat.completions.create(
             model="gpt-4o-mini",
             messages=[{"role": "user", "content": text_prompt}],
-            max_tokens=250
+            max_tokens=350
         )
         output_text = response.choices[0].message.content
     except Exception as e:
         print(f"OpenAI Text error: {e}", flush=True)
-        output_text = f"POST: Actualité en direct.\nHEADLINE: {article['title'][:50]}\nSUBTITLE: L'information"
+        output_text = f"POST: Actualité en direct en France.\nHEADLINE: {article['title'][:50]}\nSUBTITLE: L'information"
 
     fb_post, headline, subtitle = output_text, article['title'][:50], "L'information"
     for line in output_text.split('\n'):
@@ -183,7 +197,6 @@ def post_to_facebook(text, img_filename, article_url, schedule_timestamp):
         'access_token': FB_ACCESS_TOKEN
     }
     
-    # schedule_timestamp අගයක් ඇත්නම් Schedule කරයි, නැත්නම් එසැණින් පෝස්ට් කරයි
     if schedule_timestamp:
         payload['published'] = 'false'
         payload['scheduled_publish_time'] = schedule_timestamp
@@ -206,13 +219,12 @@ def run_system():
     france_tz = pytz.timezone('Europe/Paris')
     france_now = datetime.now(france_tz)
     
-    # කේතය අතින් ධාවනය කළාද යන්න හඳුනාගැනීම (Test Mode)
     is_manual_run = (EVENT_NAME == "workflow_dispatch")
     
     if is_manual_run:
         print("Manual Test Run detected! Will post immediately.", flush=True)
-        lookback_hours = 6 # පරීක්ෂා කිරීම සඳහා පසුගිය පැය 6 තුළ පුවත් සෙවීම
-        schedule_timestamp = None # None යන්නෙන් එසැණින් පෝස්ට් වන බව කියැවේ
+        lookback_hours = 6 
+        schedule_timestamp = None 
     else:
         schedule_timestamp, lookback_hours = determine_schedule_time(france_now)
     
