@@ -248,75 +248,129 @@ def wrap_words(text, font, draw, max_width):
 
 def add_news_text(image, headline, subtitle, accent_words):
     """
-    Render exact French text with Pillow rather than asking the image
-    model to spell it. Text is kept in the lower-left area.
+    Render a strong, consistent French news-poster hierarchy.
+    Typography is added locally with Pillow; this does not make another API call.
     """
     image = image.convert("RGB")
     draw = ImageDraw.Draw(image)
 
-    bold_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-    regular_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    # Condensed bold lettering gives the headline the stronger editorial look
+    # of professionally art-directed news posters. Fall back safely if absent.
+    bold_candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ]
+    regular_candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]
+    bold_path = next((p for p in bold_candidates if os.path.exists(p)), None)
+    regular_path = next((p for p in regular_candidates if os.path.exists(p)), None)
+    if not bold_path or not regular_path:
+        raise RuntimeError("Required DejaVu font files are not installed.")
 
-    margin = 70
+    margin = 66
     max_width = image.width - margin * 2
-    accent_color = random.choice(ACCENT_COLORS)
+    accent_color = "#FFD400"
+
+    # Uppercase headline creates a clear headline/subtitle hierarchy.
+    headline = re.sub(r"\s+", " ", headline).strip().upper()
+    subtitle = re.sub(r"\s+", " ", subtitle).strip()
 
     accent_set = {
-        word.strip(".,!?;:«»'’").lower()
-        for word in re.split(r"[,;]", accent_words)
+        re.sub(r"^[^\wÀ-ÿ]+|[^\wÀ-ÿ]+$", "", word).lower()
+        for word in re.split(r"[,;]", accent_words or "")
         if word.strip()
     }
 
-    # Reduce the headline font if necessary to keep the complete headline
-    # within the lower text area.
-    headline_size = 58
-    while headline_size >= 38:
-        headline_font = ImageFont.truetype(bold_path, headline_size)
-        headline_lines = wrap_words(headline, headline_font, draw, max_width)
-        if len(headline_lines) <= 4:
+    def make_lines(text, font):
+        words = text.split()
+        lines, current = [], ""
+        for word in words:
+            candidate = f"{current} {word}".strip()
+            if draw.textbbox((0, 0), candidate, font=font)[2] <= max_width:
+                current = candidate
+            else:
+                if current:
+                    lines.append(current.split())
+                current = word
+        if current:
+            lines.append(current.split())
+        return lines
+
+    # Fit the full headline into a reserved lower area; never silently truncate.
+    max_title_height = int(image.height * 0.39)
+    headline_lines = []
+    headline_font = None
+    headline_size = 84
+
+    while headline_size >= 48:
+        candidate_font = ImageFont.truetype(bold_path, headline_size)
+        candidate_lines = make_lines(headline, candidate_font)
+        line_height = int(headline_size * 1.02)
+        if len(candidate_lines) <= 4 and len(candidate_lines) * line_height <= max_title_height:
+            headline_font = candidate_font
+            headline_lines = candidate_lines
             break
         headline_size -= 2
 
-    headline_lines = headline_lines[:4]
-    subtitle_font = ImageFont.truetype(regular_path, 25)
-    subtitle_lines = wrap_words(subtitle, subtitle_font, draw, max_width)[:2]
+    if headline_font is None:
+        headline_font = ImageFont.truetype(bold_path, 48)
+        headline_lines = make_lines(headline, headline_font)
 
-    headline_line_height = int(headline_size * 1.22)
-    subtitle_line_height = 34
+    subtitle_size = 27
+    subtitle_font = ImageFont.truetype(regular_path, subtitle_size)
+    subtitle_lines = make_lines(subtitle, subtitle_font)[:2]
+
+    title_line_height = int(headline_size * 1.02)
+    subtitle_line_height = 36
+    gap = 18
     total_height = (
-        len(headline_lines) * headline_line_height
-        + 14
+        len(headline_lines) * title_line_height
+        + gap
         + len(subtitle_lines) * subtitle_line_height
     )
 
-    # Reserve a bottom-left text block while keeping a little bottom margin.
-    y = max(image.height - total_height - 75, int(image.height * 0.58))
+    # Anchor the complete text block to the bottom with consistent margins.
+    y = max( int(image.height * 0.56), image.height - total_height - 72 )
+
+    # Slight dark backing and text stroke protect readability on busy photos.
+    panel_top = max(0, y - 30)
+    overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
+    overlay_draw = ImageDraw.Draw(overlay)
+    overlay_draw.rectangle(
+        (0, panel_top, image.width, image.height),
+        fill=(0, 0, 0, 105)
+    )
+    image = Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
+    draw = ImageDraw.Draw(image)
 
     for line in headline_lines:
         x = margin
         for word in line:
             token = word + " "
-            normalized = word.strip(".,!?;:«»'’").lower()
+            normalized = re.sub(r"^[^\wÀ-ÿ]+|[^\wÀ-ÿ]+$", "", word).lower()
             color = accent_color if normalized in accent_set else "#FFFFFF"
-
             draw.text(
-                (x, y),
-                token,
-                font=headline_font,
-                fill=color,
-                stroke_width=0
+                (x + 2, y + 3), token, font=headline_font, fill=(0, 0, 0),
+                stroke_width=2, stroke_fill=(0, 0, 0)
+            )
+            draw.text(
+                (x, y), token, font=headline_font, fill=color,
+                stroke_width=1, stroke_fill=(0, 0, 0)
             )
             x += draw.textbbox((0, 0), token, font=headline_font)[2]
+        y += title_line_height
 
-        y += headline_line_height
-
-    y += 10
+    y += gap
     for line in subtitle_lines:
+        subtitle_text = " ".join(line)
         draw.text(
-            (margin, y),
-            " ".join(line),
-            font=subtitle_font,
-            fill="#FFFFFF"
+            (margin + 1, y + 2), subtitle_text, font=subtitle_font,
+            fill=(0, 0, 0), stroke_width=1, stroke_fill=(0, 0, 0)
+        )
+        draw.text(
+            (margin, y), subtitle_text, font=subtitle_font,
+            fill="#FFFFFF", stroke_width=0
         )
         y += subtitle_line_height
 
