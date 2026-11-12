@@ -681,13 +681,13 @@ def run_system():
     fb_result = post_to_facebook(facebook_message, img_filename, schedule_timestamp)
     
     if fb_result:
-        print(f`FB Result Success: {fb_result}`)
+        print(f"FB Result Success: {fb_result}")
         save_posted_link(article['url'])
     else:
         print("Publication failed at Facebook API level.")
     
-        if img_filename and os.path.exists(img_filename): 
-            os.remove(img_filename)
+    if img_filename and os.path.exists(img_filename): 
+        os.remove(img_filename)
 
 if __name__ == "__main__":
     run_system()
