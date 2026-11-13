@@ -24,7 +24,6 @@ FB_PAGE_ID = os.environ.get("FB_PAGE_ID")
 FB_ACCESS_TOKEN = os.environ.get("FB_ACCESS_TOKEN")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
 GITHUB_EVENT_NAME = os.environ.get("GITHUB_EVENT_NAME", "")
-GITHUB_EVENT_SCHEDULE = os.environ.get("GITHUB_EVENT_SCHEDULE", "").strip()
 
 if not OPENAI_API_KEY:
     raise RuntimeError("Missing OPENAI_API_KEY environment variable.")
@@ -41,7 +40,7 @@ TARGET_SIZE = (1086, 1448)
 ACCENT_COLORS = ["#FF3030", "#FFD400", "#FF9B45", "#39BFFF", "#70DB70"]
 POSTED_LOG_FILE = "posted_links.txt"
 LAST_RUN_SLOT_FILE = "last_run_slot.txt"
-FB_GRAPH_VERSION = os.environ.get("FB_GRAPH_VERSION") or "v18.0"
+FB_GRAPH_VERSION = os.environ.get("FB_GRAPH_VERSION", "v18.0")
 
 # --- DUPLICATE PREVENTION STORAGE ---
 def load_posted_links():
@@ -68,91 +67,45 @@ except Exception as e:
 def clean_html(raw_html):
     return re.sub(re.compile('<.*?>'), '', raw_html)
 
-# --- FRANCE-LOCAL SCHEDULING LOGIC ---
-# GitHub cron is UTC. Both UTC alternatives are listed in the workflow
-# to cover CET/CEST; this function accepts only the cron matching today's
-# Europe/Paris offset, so the alternate trigger is ignored.
-SCHEDULE_DELAY_LIMIT_MINUTES = 240  # tolerate GitHub queue delays up to 4 hours
-
-def load_last_run_slot():
-    if not os.path.exists(LAST_RUN_SLOT_FILE):
-        return ""
-    try:
-        with open(LAST_RUN_SLOT_FILE, "r", encoding="utf-8") as file:
-            return file.read().strip()
-    except OSError as error:
-        print(f"Could not read last-run slot file: {error}", flush=True)
-        return ""
-
-def save_last_run_slot(slot_id):
-    with open(LAST_RUN_SLOT_FILE, "w", encoding="utf-8") as file:
-        file.write(slot_id + "\\n")
-
-def determine_schedule_time(france_now):
+# --- STRICT EXACT TIME SLOTS & LOOKBACK WINDOWS ---
+def get_execution_slot(france_now):
     """
-    Scheduled slots (Europe/Paris):
-      Morning:  07:05 trigger; previous day 18:00 -> today 07:00
-      Midday:   12:35 trigger; today 07:00 -> today 12:30
-      Evening:  18:05 trigger; today 12:30 -> today 18:00
-
-    The cron expression from the GitHub event is checked against the
-    correct UTC trigger for the current CET/CEST offset. No Facebook
-    scheduled-publishing timestamp is created.
+    Strict slots and lookback windows:
+    - 7:00 AM Slot (Acceptable 06:00 - 10:59): Look back Yesterday 18:00 (6 PM) -> Today 07:00 (7 AM)
+    - 11:30 AM Slot (Acceptable 11:00 - 16:59): Look back Today 07:00 (7 AM) -> Today 11:30 AM
+    - 6:00 PM Slot (Acceptable 17:00 - 23:59): Look back Today 11:30 AM -> Today 18:00 (6 PM)
     """
-    slots = [
-        ("MORNING", 7, 5, 18, 0, 7, 0, -1),
-        ("MIDDAY", 12, 35, 7, 0, 12, 30, 0),
-        ("EVENING", 18, 5, 12, 30, 18, 0, 0),
-    ]
+    current_hour = france_now.hour
+    current_date_str = france_now.strftime("%Y-%m-%d")
+    france_tz = france_now.tzinfo
 
-    for name, trigger_hour, trigger_minute, start_hour, start_minute, end_hour, end_minute, start_day_offset in slots:
-        trigger_local = france_now.replace(
-            hour=trigger_hour, minute=trigger_minute, second=0, microsecond=0
-        )
-        trigger_local = france_now.tzinfo.normalize(trigger_local)
-        trigger_utc = trigger_local.astimezone(pytz.utc)
-        expected_cron = f"{trigger_utc.minute} {trigger_utc.hour} * * *"
+    if 6 <= current_hour <= 10:
+        slot_id = f"{current_date_str}_07AM"
+        start_time = (france_now - timedelta(days=1)).replace(hour=18, minute=0, second=0, microsecond=0)
+        end_time = france_now.replace(hour=7, minute=0, second=0, microsecond=0)
 
-        # This is the key DST guard: the other UTC cron alternative
-        # cannot accidentally publish a second post.
-        if not GITHUB_EVENT_SCHEDULE or GITHUB_EVENT_SCHEDULE != expected_cron:
-            continue
+    elif 11 <= current_hour <= 16:
+        slot_id = f"{current_date_str}_1130AM"
+        start_time = france_now.replace(hour=7, minute=0, second=0, microsecond=0)
+        end_time = france_now.replace(hour=11, minute=30, second=0, microsecond=0)
 
-        delay_seconds = (france_now.astimezone(pytz.utc) - trigger_utc).total_seconds()
-        if delay_seconds < 0 or delay_seconds > SCHEDULE_DELAY_LIMIT_MINUTES * 60:
-            continue
+    elif 17 <= current_hour <= 23:
+        slot_id = f"{current_date_str}_06PM"
+        start_time = france_now.replace(hour=11, minute=30, second=0, microsecond=0)
+        end_time = france_now.replace(hour=18, minute=0, second=0, microsecond=0)
 
-        slot_date = france_now.strftime("%Y-%m-%d")
-        slot_id = f"{slot_date}_{name}_{trigger_hour:02d}{trigger_minute:02d}"
+    else:
+        return None, None, None
 
-        start_date = france_now.date() + timedelta(days=start_day_offset)
-        start_naive = datetime(
-            start_date.year, start_date.month, start_date.day,
-            start_hour, start_minute
-        )
-        end_naive = datetime(
-            france_now.year, france_now.month, france_now.day,
-            end_hour, end_minute
-        )
-        france_tz = pytz.timezone("Europe/Paris")
-        window_start = france_tz.localize(start_naive)
-        window_end = france_tz.localize(end_naive)
+    window_start = france_tz.normalize(start_time)
+    window_end = france_tz.normalize(end_time)
 
-        return slot_id, window_start, window_end
-
-    print(
-        f"No valid scheduled slot for this event. Local time: "
-        f"{france_now.strftime('%Y-%m-%d %H:%M %Z')}; "
-        f"event cron: {GITHUB_EVENT_SCHEDULE or 'not supplied'}",
-        flush=True
-    )
-    return None, None, None
-# ---------------------------------
-
+    return slot_id, window_start, window_end
+# --------------------------------------------------
 
 def get_best_article(window_start, window_end):
     print(
-        f"Fetching France news published between "
+        f"Fetching France news published strictly between "
         f"{window_start.strftime('%Y-%m-%d %H:%M %Z')} and "
         f"{window_end.strftime('%Y-%m-%d %H:%M %Z')}...",
         flush=True
@@ -254,10 +207,6 @@ def get_person_reference(image_url):
         return None
 
 def parse_field(text, field):
-    """
-    Extract a named section from the AI response.
-    Accepts plain labels and common Markdown variants such as **POST:**.
-    """
     fields = {
         "POST", "HASHTAGS", "HEADLINE", "SUBTITLE", "VISUAL_TYPE",
         "PERSON_NAME", "VISUAL_SCENE", "ACCENT_WORDS"
@@ -295,10 +244,6 @@ def parse_field(text, field):
     return "\n".join(collected).strip().strip("`").strip()
 
 def format_post_paragraphs(post_text):
-    """
-    Ensure clean double-newline spacing between paragraphs for readability,
-    without collapsing intentional paragraph breaks.
-    """
     if not post_text:
         return ""
     cleaned = re.sub(r'(?:\s*#[\wÀ-ÿ-]+)+\s*$', '', post_text).strip()
@@ -321,11 +266,6 @@ def wrap_words(text, font, draw, max_width):
     return lines
 
 def add_news_text(image, headline, subtitle, accent_words):
-    """
-    Render a bold French news poster using the exact font style, color, stroke, and shadow settings
-    from the original prompt (very heavy large headline, proportionally larger subtitle, yellow accents,
-    and soft text-shaped black halo/glow).
-    """
     image = image.convert("RGB")
     draw = ImageDraw.Draw(image)
 
@@ -495,39 +435,20 @@ def process_with_openai(article):
     )
 
     try:
-        response = client.responses.create(
+        response = client.chat.completions.create(
             model=TEXT_MODEL,
-            input=text_prompt,
-            max_output_tokens=1200
+            messages=[{"role": "user", "content": text_prompt}],
+            max_completion_tokens=600
         )
-
-        output_text = (getattr(response, "output_text", None) or "").strip()
-
-        if not output_text:
-            extracted_parts = []
-            for item in (getattr(response, "output", None) or []):
-                for content in (getattr(item, "content", None) or []):
-                    content_type = getattr(content, "type", "")
-                    content_text = getattr(content, "text", None)
-                    if content_type in ("output_text", "text") and content_text:
-                        extracted_parts.append(content_text)
-                    elif content_type == "refusal" and content_text:
-                        print(f"OpenAI refusal: {content_text}", flush=True)
-            output_text = "\n".join(extracted_parts).strip()
-
-        if not output_text:
-            print("CRITICAL: OpenAI returned no usable text.", flush=True)
-            return None
-
-        return output_text
-
+        output_text = response.choices[0].message.content
     except Exception as e:
-        print(f"CRITICAL OpenAI Text API Error: {type(e).__name__}: {e}", flush=True)
+        print(f"CRITICAL OpenAI Text API Error: {e}", flush=True)
         return None
+
+    return output_text
 
 def generate_news_image(article_url, visual_type, visual_scene, person_name, headline, subtitle, accent_words):
     reference_image = None
-
     if visual_type.strip().upper() == "PERSON":
         article_image_url = extract_article_image(article_url)
         reference_image = get_person_reference(article_image_url)
@@ -605,69 +526,65 @@ def generate_news_image(article_url, visual_type, visual_scene, person_name, hea
         print(f"CRITICAL Image Generation API Error: {e}", flush=True)
         return None
 
+# --- INSTANT PUBLISHING (NO SCHEDULING) ---
 def post_to_facebook(text, img_filename):
-    """Publish the photo immediately; never create a scheduled Facebook post."""
     if not img_filename or not os.path.exists(img_filename):
         print("Aborting Facebook publication: Image file missing.", flush=True)
         return None
 
     payload = {
-        "message": text,
-        "access_token": FB_ACCESS_TOKEN,
-        "published": "true",
+        'message': text,
+        'access_token': FB_ACCESS_TOKEN
     }
-
+            
     fb_url = f"https://graph.facebook.com/{FB_GRAPH_VERSION}/{FB_PAGE_ID}/photos"
-
+    
     try:
-        with open(img_filename, "rb") as image_file:
-            response = requests.post(
-                fb_url, data=payload, files={"source": image_file}, timeout=60
-            )
-
+        with open(img_filename, 'rb') as f:
+            response = requests.post(fb_url, data=payload, files={'source': f}, timeout=30)
+            
         try:
-            result = response.json()
+            res_json = response.json()
         except ValueError:
-            result = {"raw_response": response.text[:1000]}
-
-        if response.status_code not in (200, 201) or "error" in result:
-            print(f"Facebook Graph API Error Response: {result}", flush=True)
+            res_json = {"raw_response": response.text[:1000]}
+        if response.status_code not in (200, 201) or 'error' in res_json:
+            print(f"Facebook Graph API Error Response: {res_json}", flush=True)
             return None
-
-        return result
-
-    except Exception as error:
-        print(f"Facebook Network/API Exception: {error}", flush=True)
+        return res_json
+    except Exception as e:
+        print(f"Facebook Network/API Exception: {e}", flush=True)
         return None
-
+# -------------------------------------------
 
 def run_system():
-    france_tz = pytz.timezone("Europe/Paris")
+    france_tz = pytz.timezone('Europe/Paris')
     france_now = datetime.now(france_tz)
-
-    is_manual_run = GITHUB_EVENT_NAME == "workflow_dispatch"
-
+    
+    is_manual_run = (GITHUB_EVENT_NAME == "workflow_dispatch")
+    
     if is_manual_run:
-        print("Manual workflow run detected: publishing immediately.", flush=True)
+        print("Manual Test Run detected! Will post immediately.", flush=True)
         window_end = france_now
-        window_start = window_end - timedelta(hours=6)
-        slot_id = None
+        window_start = france_now - timedelta(hours=6)
+        slot_id = None 
     else:
-        slot_id, window_start, window_end = determine_schedule_time(france_now)
+        slot_id, window_start, window_end = get_execution_slot(france_now)
         if slot_id is None:
-            print("This cron event is not the valid France-local slot. Skipping.", flush=True)
+            print("Outside the target execution windows. Halting.")
             return
-
-        previous_slot = load_last_run_slot()
-        if previous_slot == slot_id:
-            print(f"Slot {slot_id} has already been processed. Skipping duplicate run.", flush=True)
-            return
-
+            
+        # Check tracking file to avoid duplicate posts in the same slot
+        if os.path.exists(LAST_RUN_SLOT_FILE):
+            with open(LAST_RUN_SLOT_FILE, "r") as f:
+                if f.read().strip() == slot_id:
+                    print(f"Slot '{slot_id}' already executed today! Halting to prevent duplicate post.", flush=True)
+                    return
+    
     article = get_best_article(window_start, window_end)
-    if not article:
-        print("No eligible fresh articles found in this news window.")
+    if not article: 
+        print("No eligible fresh articles found in this window.")
         return
-
+        
     ai_output = process_with_openai(article)
     if not ai_output:
         print("Process halted securely: Text generation failed.")
@@ -683,7 +600,7 @@ def run_system():
     subtitle = parse_field(ai_output, "SUBTITLE")
 
     post_formatted = format_post_paragraphs(post_raw)
-    hashtags_clean = " ".join(re.findall(r"#[\\wÀ-ÿ-]+", hashtags_raw)) or hashtags_raw.strip()
+    hashtags_clean = " ".join(re.findall(r'#[\wÀ-ÿ-]+', hashtags_raw)) or hashtags_raw.strip()
 
     required_fields = {
         "POST": post_formatted,
@@ -709,36 +626,39 @@ def run_system():
         print("Invalid visual type returned by AI. Halting securely.", flush=True)
         return
 
-    facebook_message = f"{post_formatted}\\n\\n{hashtags_clean}"
+    facebook_message = f"{post_formatted}\n\n{hashtags_clean}"
 
     img_filename = generate_news_image(
-        article_url=article["url"],
+        article_url=article['url'],
         visual_type=visual_type,
         visual_scene=visual_scene,
         person_name=person_name,
         headline=headline,
         subtitle=subtitle,
-        accent_words=accent_words,
+        accent_words=accent_words
     )
 
     if not img_filename or not os.path.exists(img_filename):
         print("Process halted: Could not generate a valid image poster.")
         return
 
-    print("Publishing to Facebook immediately...", flush=True)
+    print("Publishing selected news to Facebook IMMEDIATELY...")
+        
     fb_result = post_to_facebook(facebook_message, img_filename)
-
+    
     if fb_result:
-        print(f"Facebook publication successful: {fb_result}", flush=True)
-        save_posted_link(article["url"])
-        if slot_id:
-            save_last_run_slot(slot_id)
+        print(f"FB Result Success: {fb_result}")
+        save_posted_link(article['url'])
+        
+        # Save tracking data only on successful instant publish
+        if not is_manual_run and slot_id:
+            with open(LAST_RUN_SLOT_FILE, "w") as f:
+                f.write(slot_id)
     else:
-        print("Publication failed at Facebook API level.", flush=True)
-
-    if img_filename and os.path.exists(img_filename):
+        print("Publication failed at Facebook API level.")
+    
+    if img_filename and os.path.exists(img_filename): 
         os.remove(img_filename)
-
 
 if __name__ == "__main__":
     run_system()
