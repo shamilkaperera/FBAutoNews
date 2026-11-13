@@ -1,3 +1,4 @@
+
 import os
 import re
 import cv2
@@ -66,43 +67,80 @@ except Exception as e:
 def clean_html(raw_html):
     return re.sub(re.compile('<.*?>'), '', raw_html)
 
+# --- CEST TRIGGER AND NEWS WINDOWS ---
 def determine_schedule_time(france_now):
     """
-    Run only during the first 30 minutes after one of the three
-    France-local publishing slots with exact news windows:
-    - 08:00 -> Yesterday 18:00 to Today 08:00
-    - 12:30 -> Today 07:00 to Today 12:30
-    - 19:00 -> Today 12:30 to Today 19:00
+    Use CEST (UTC+2) only.
+
+    Trigger windows:
+    - 07:05 CEST -> Yesterday 18:00 to Today 07:00
+    - 11:35 CEST -> Today 07:00 to Today 11:30
+    - 18:05 CEST -> Today 11:30 to Today 18:00
+
+    Facebook publication happens immediately after image generation.
+    No Facebook scheduled timestamp is used.
     """
+
+    cest_tz = pytz.FixedOffset(120)
+
     slots = [
-        (8, 0, -1, 18, 0, 8, 0),
-        (12, 30, 0, 7, 0, 12, 30),
-        (19, 0, 0, 12, 30, 19, 0),
+        (7, 5, -1, 18, 0, 7, 0),
+        (11, 35, 0, 7, 0, 11, 30),
+        (18, 5, 0, 11, 30, 18, 0),
     ]
 
-    france_tz = france_now.tzinfo
-
     for slot_h, slot_m, day_offset, start_h, start_m, end_h, end_m in slots:
+
         slot_time = france_now.replace(
-            hour=slot_h, minute=slot_m, second=0, microsecond=0
+            hour=slot_h,
+            minute=slot_m,
+            second=0,
+            microsecond=0
         )
+
         elapsed = (france_now - slot_time).total_seconds()
 
         if 0 <= elapsed <= 1800:
-            scheduled_time = france_now + timedelta(minutes=10)
-            utc_target = scheduled_time.astimezone(pytz.utc)
 
-            base_start_day = (france_now + timedelta(days=day_offset)).replace(
-                hour=start_h, minute=start_m, second=0, microsecond=0
+            start_date = (
+                france_now + timedelta(days=day_offset)
+            ).date()
+
+            end_date = france_now.date()
+
+            window_start = cest_tz.localize(
+                datetime(
+                    start_date.year,
+                    start_date.month,
+                    start_date.day,
+                    start_h,
+                    start_m
+                )
             )
-            window_start = france_tz.normalize(base_start_day)
 
-            base_end_day = france_now.replace(
-                hour=end_h, minute=end_m, second=0, microsecond=0
+            window_end = cest_tz.localize(
+                datetime(
+                    end_date.year,
+                    end_date.month,
+                    end_date.day,
+                    end_h,
+                    end_m
+                )
             )
-            window_end = france_tz.normalize(base_end_day)
 
-            return int(utc_target.timestamp()), window_start, window_end
+            print(
+                f"Matched CEST trigger: {slot_h:02d}:{slot_m:02d}",
+                flush=True
+            )
+
+            print(
+                f"News collection window: "
+                f"{window_start.strftime('%Y-%m-%d %H:%M %Z')} to "
+                f"{window_end.strftime('%Y-%m-%d %H:%M %Z')}",
+                flush=True
+            )
+
+            return None, window_start, window_end
 
     return None, None, None
 
@@ -117,13 +155,13 @@ def get_best_article(window_start, window_end):
     start_ts = window_start.astimezone(pytz.utc).timestamp()
     end_ts = window_end.astimezone(pytz.utc).timestamp()
     posted_links = load_posted_links()
-    
+
     rss_feeds = [
-        "https://www.francetvinfo.fr/france.rss", 
+        "https://www.francetvinfo.fr/france.rss",
         "https://actu.fr/rss.xml",
         "https://www.bfmtv.com/rss/news-24-7/"
     ]
-    
+
     for feed in rss_feeds:
         try:
             feed_req = requests.get(feed, headers=HEADERS, timeout=15)
@@ -142,20 +180,25 @@ def get_best_article(window_start, window_end):
                 lower_link = link.lower()
                 if 'podcast' in lower_link or '/monde/' in lower_link or '/international/' in lower_link:
                     continue
-                
+
                 title = entry.get('title', '')
                 summary = clean_html(entry.get('summary', ''))
                 score = len(summary)
-                candidates.append({'url': link, 'title': title, 'summary': summary, 'score': score})
+                candidates.append({
+                    'url': link,
+                    'title': title,
+                    'summary': summary,
+                    'score': score
+                })
         except Exception as e:
             print(f"Feed parse error ({feed}): {e}", flush=True)
-            
+
     if not candidates:
         return None
-        
+
     candidates.sort(key=lambda x: x['score'], reverse=True)
     best_article = candidates[0]
-    
+
     try:
         full_res = requests.get(best_article['url'], headers=HEADERS, timeout=15)
         full_res.raise_for_status()
@@ -166,7 +209,7 @@ def get_best_article(window_start, window_end):
     except Exception as e:
         print(f"Full text scrape warning: {e}", flush=True)
         best_article['full_text'] = best_article['summary']
-        
+
     return best_article
 
 def extract_article_image(article_url):
@@ -197,7 +240,7 @@ def get_person_reference(image_url):
         if len(faces) == 0:
             print("No human face detected. Using conceptual image.")
             return None
-        
+
         pil_image = Image.open(BytesIO(raw_image)).convert("RGB")
         buffer = BytesIO()
         pil_image.save(buffer, format="JPEG", quality=95)
@@ -570,19 +613,16 @@ def post_to_facebook(text, img_filename, schedule_timestamp):
         'message': text,
         'access_token': FB_ACCESS_TOKEN
     }
-    
-    if schedule_timestamp:
-        payload['published'] = 'false'
-        payload['scheduled_publish_time'] = schedule_timestamp
-    else:
-        payload['published'] = 'true'
-            
+
+    # Always publish immediately after the image is ready.
+    payload['published'] = 'true'
+
     fb_url = f"https://graph.facebook.com/{FB_GRAPH_VERSION}/{FB_PAGE_ID}/photos"
-    
+
     try:
         with open(img_filename, 'rb') as f:
             response = requests.post(fb_url, data=payload, files={'source': f}, timeout=30)
-            
+
         try:
             res_json = response.json()
         except ValueError:
@@ -596,27 +636,34 @@ def post_to_facebook(text, img_filename, schedule_timestamp):
         return None
 
 def run_system():
-    france_tz = pytz.timezone('Europe/Paris')
-    france_now = datetime.now(france_tz)
-    
     is_manual_run = (GITHUB_EVENT_NAME == "workflow_dispatch")
-    
+
     if is_manual_run:
         print("Manual Test Run detected! Will post immediately.", flush=True)
+
+        france_tz = pytz.timezone('Europe/Paris')
+        france_now = datetime.now(france_tz)
+
         window_end = france_now
         window_start = france_now - timedelta(hours=6)
-        schedule_timestamp = None 
+        schedule_timestamp = None
+
     else:
-        schedule_timestamp, window_start, window_end = determine_schedule_time(france_now)
-        if schedule_timestamp is None:
-            print("Outside the three France-local publishing windows. No post will be created.")
+        # Use CEST (UTC+2) consistently throughout the year.
+        cest_tz = pytz.FixedOffset(120)
+        cest_now = datetime.now(pytz.utc).astimezone(cest_tz)
+
+        schedule_timestamp, window_start, window_end = determine_schedule_time(cest_now)
+
+        if window_start is None or window_end is None:
+            print("Outside the three CEST trigger windows. No post will be created.")
             return
-    
+
     article = get_best_article(window_start, window_end)
-    if not article: 
+    if not article:
         print("No eligible fresh articles found in this window.")
         return
-        
+
     ai_output = process_with_openai(article)
     if not ai_output:
         print("Process halted securely: Text generation failed.")
@@ -674,20 +721,17 @@ def run_system():
         print("Process halted: Could not generate a valid image poster.")
         return
 
-    if is_manual_run:
-        print("Publishing selected news to Facebook immediately...")
-    else:
-        print(f"Scheduling selected news to Facebook for Unix Time: {schedule_timestamp}")
-        
-    fb_result = post_to_facebook(facebook_message, img_filename, schedule_timestamp)
-    
+    print("Publishing selected news to Facebook immediately...", flush=True)
+
+    fb_result = post_to_facebook(facebook_message, img_filename, None)
+
     if fb_result:
         print(f"FB Result Success: {fb_result}")
         save_posted_link(article['url'])
     else:
         print("Publication failed at Facebook API level.")
-    
-        if img_filename and os.path.exists(img_filename): 
+
+        if img_filename and os.path.exists(img_filename):
             os.remove(img_filename)
 
 if __name__ == "__main__":
