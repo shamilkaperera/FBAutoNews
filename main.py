@@ -66,45 +66,46 @@ except Exception as e:
 def clean_html(raw_html):
     return re.sub(re.compile('<.*?>'), '', raw_html)
 
+# --- UPDATED SCHEDULING LOGIC ---
 def determine_schedule_time(france_now):
     """
-    Run only during the first 30 minutes after one of the three
+    Relaxed schedule to accommodate GitHub Actions cron delays.
     France-local publishing slots with exact news windows:
-    - 08:00 -> Yesterday 18:00 to Today 08:00
-    - 12:30 -> Today 07:00 to Today 12:30
-    - 19:00 -> Today 12:30 to Today 19:00
+    - Morning (~08:00) -> Yesterday 18:00 to Today 08:00
+    - Midday (~12:30)  -> Today 07:00 to Today 12:30
+    - Evening (~19:00) -> Today 12:30 to Today 19:00
     """
-    slots = [
-        (8, 0, -1, 18, 0, 8, 0),
-        (12, 30, 0, 7, 0, 12, 30),
-        (19, 0, 0, 12, 30, 19, 0),
-    ]
+    current_hour = france_now.hour
+
+    if current_hour < 11:
+        # Morning slot
+        day_offset, start_h, start_m, end_h, end_m = (-1, 18, 0, 8, 0)
+    elif current_hour < 16:
+        # Midday slot
+        day_offset, start_h, start_m, end_h, end_m = (0, 7, 0, 12, 30)
+    else:
+        # Evening slot
+        day_offset, start_h, start_m, end_h, end_m = (0, 12, 30, 19, 0)
 
     france_tz = france_now.tzinfo
 
-    for slot_h, slot_m, day_offset, start_h, start_m, end_h, end_m in slots:
-        slot_time = france_now.replace(
-            hour=slot_h, minute=slot_m, second=0, microsecond=0
-        )
-        elapsed = (france_now - slot_time).total_seconds()
+    # GitHub Actions මඟින් ස්ක්‍රිප්ට් එක Run වන නිසා, අපි පෝස්ට් එකක් හැදීම අනිවාර්ය කරමු.
+    # දැනට පවතින වෙලාවෙන් විනාඩි 10කට පසුව පෝස්ට් වීමට Schedule කරමු.
+    scheduled_time = france_now + timedelta(minutes=10)
+    utc_target = scheduled_time.astimezone(pytz.utc)
 
-        if 0 <= elapsed <= 1800:
-            scheduled_time = france_now + timedelta(minutes=10)
-            utc_target = scheduled_time.astimezone(pytz.utc)
+    base_start_day = (france_now + timedelta(days=day_offset)).replace(
+        hour=start_h, minute=start_m, second=0, microsecond=0
+    )
+    window_start = france_tz.normalize(base_start_day)
 
-            base_start_day = (france_now + timedelta(days=day_offset)).replace(
-                hour=start_h, minute=start_m, second=0, microsecond=0
-            )
-            window_start = france_tz.normalize(base_start_day)
+    base_end_day = france_now.replace(
+        hour=end_h, minute=end_m, second=0, microsecond=0
+    )
+    window_end = france_tz.normalize(base_end_day)
 
-            base_end_day = france_now.replace(
-                hour=end_h, minute=end_m, second=0, microsecond=0
-            )
-            window_end = france_tz.normalize(base_end_day)
-
-            return int(utc_target.timestamp()), window_start, window_end
-
-    return None, None, None
+    return int(utc_target.timestamp()), window_start, window_end
+# ---------------------------------
 
 def get_best_article(window_start, window_end):
     print(
