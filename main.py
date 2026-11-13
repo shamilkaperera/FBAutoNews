@@ -228,7 +228,7 @@ def get_person_reference(image_url):
         pil_image.save(buffer, format="JPEG", quality=95)
         buffer.seek(0)
         buffer.name = "article_reference.jpg"
-        # Haar detection finds a face, but cannot verify that it is the named person.\n        print("Face detected in article image; identity is not independently verified.")
+        print("Face detected in article image; identity is not independently verified.")
         return buffer
     except Exception as error:
         print("Reference image processing failed:", error)
@@ -256,8 +256,9 @@ def wrap_words(text, font, draw, max_width):
 
 def add_news_text(image, headline, subtitle, accent_words):
     """
-    Render exact French text with Pillow rather than asking the image
-    model to spell it. Text is kept in the lower-left area.
+    Render exact French text with enhanced font sizes, character drop-shadow 
+    (no square background boxes), and higher vertical positioning to protect 
+    the main subject / graphic objects in the image.
     """
     image = image.convert("RGB")
     draw = ImageDraw.Draw(image)
@@ -275,10 +276,9 @@ def add_news_text(image, headline, subtitle, accent_words):
         if word.strip()
     }
 
-    # Reduce the headline font if necessary to keep the complete headline
-    # within the lower text area.
-    headline_size = 58
-    while headline_size >= 38:
+    # Enhanced larger font sizing for full look and impact
+    headline_size = 68
+    while headline_size >= 46:
         headline_font = ImageFont.truetype(bold_path, headline_size)
         headline_lines = wrap_words(headline, headline_font, draw, max_width)
         if len(headline_lines) <= 4:
@@ -286,19 +286,22 @@ def add_news_text(image, headline, subtitle, accent_words):
         headline_size -= 2
 
     headline_lines = headline_lines[:4]
-    subtitle_font = ImageFont.truetype(regular_path, 25)
+    
+    # Larger subtitle size
+    subtitle_font = ImageFont.truetype(regular_path, 32)
     subtitle_lines = wrap_words(subtitle, subtitle_font, draw, max_width)[:2]
 
     headline_line_height = int(headline_size * 1.22)
-    subtitle_line_height = 34
+    subtitle_line_height = 42
     total_height = (
         len(headline_lines) * headline_line_height
-        + 14
+        + 18
         + len(subtitle_lines) * subtitle_line_height
     )
 
-    # Reserve a bottom-left text block while keeping a little bottom margin.
-    y = max(image.height - total_height - 75, int(image.height * 0.58))
+    # Positioned higher up on the image canvas to leave ample space and 
+    # prevent blocking central objects/characters.
+    y = max(image.height - total_height - 110, int(image.height * 0.45))
 
     for line in headline_lines:
         x = margin
@@ -307,6 +310,19 @@ def add_news_text(image, headline, subtitle, accent_words):
             normalized = word.strip(".,!?;:«»'’").lower()
             color = accent_color if normalized in accent_set else "#FFFFFF"
 
+            # Render smooth custom drop-shadow around fonts (no square box)
+            shadow_offset = 3
+            for dx in range(-shadow_offset, shadow_offset + 1):
+                for dy in range(-shadow_offset, shadow_offset + 1):
+                    if dx != 0 or dy != 0:
+                        draw.text(
+                            (x + dx, y + dy),
+                            token,
+                            font=headline_font,
+                            fill="#000000"
+                        )
+
+            # Draw main text over shadow
             draw.text(
                 (x, y),
                 token,
@@ -318,11 +334,24 @@ def add_news_text(image, headline, subtitle, accent_words):
 
         y += headline_line_height
 
-    y += 10
+    y += 12
     for line in subtitle_lines:
+        sub_text = " ".join(line)
+        # Drop shadow for subtitle as well
+        shadow_offset = 2
+        for dx in range(-shadow_offset, shadow_offset + 1):
+            for dy in range(-shadow_offset, shadow_offset + 1):
+                if dx != 0 or dy != 0:
+                    draw.text(
+                        (margin + dx, y + dy),
+                        sub_text,
+                        font=subtitle_font,
+                        fill="#000000"
+                    )
+
         draw.text(
             (margin, y),
-            " ".join(line),
+            sub_text,
             font=subtitle_font,
             fill="#FFFFFF"
         )
@@ -362,7 +391,6 @@ def process_with_openai(article):
     )
 
     try:
-        # GPT-6 models are called through the Responses API.
         response = client.responses.create(
             model=TEXT_MODEL,
             input=text_prompt,
@@ -398,7 +426,7 @@ def generate_news_image(article_url, visual_type, visual_scene, person_name, hea
         subject_instruction = f"""
         MAIN SUBJECT: {person_name}
         Use the supplied article photograph as the visual reference for the main subject. Preserve the visible person's facial features and natural appearance. Do not invent identity details.
-        Place the person prominently, occupying approximately 45–55 percent of the composition.
+        Place the person prominently, occupying approximately 45–55 percent of the composition, keeping the primary subject centered or slightly higher up so lower text overlays do not obscure critical features.
         Do not replace the person with a fictional character.
         """
         print("IMAGE MODE: PERSON REFERENCE EDIT")
@@ -408,6 +436,7 @@ def generate_news_image(article_url, visual_type, visual_scene, person_name, hea
         Do not force a human character into this image.
         Create an original, powerful editorial visual representing the actual news story.
         Use symbolic objects, environments, architecture, documents, relevant locations, or visual metaphors.
+        Ensure the main focal point is centered or positioned in the upper half of the frame.
         The main visual concept must be: {visual_scene}
         """
         print("IMAGE MODE: CONCEPTUAL GENERATION")
@@ -450,7 +479,6 @@ def generate_news_image(article_url, visual_type, visual_scene, person_name, hea
         image_bytes = base64.b64decode(image_response.data[0].b64_json)
         image = Image.open(BytesIO(image_bytes)).convert("RGB")
 
-        # Correct 3:4 output without stretching using ImageOps.fit
         image = ImageOps.fit(
             image,
             TARGET_SIZE,
@@ -511,7 +539,6 @@ def run_system():
     is_manual_run = GITHUB_EVENT_NAME == "workflow_dispatch"
 
     if is_manual_run:
-        # Manual workflow_dispatch is an immediate test publication.
         print("Manual workflow run detected. This run will publish immediately.", flush=True)
         window_end_ts = int(france_now.astimezone(pytz.utc).timestamp())
         window_start_ts = window_end_ts - (6 * 60 * 60)
@@ -592,4 +619,3 @@ def run_system():
 
 if __name__ == "__main__":
     run_system()
-
