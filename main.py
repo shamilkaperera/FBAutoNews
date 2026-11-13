@@ -67,11 +67,6 @@ def clean_html(raw_html):
     return re.sub(re.compile('<.*?>'), '', raw_html)
 
 def determine_schedule_time(france_now):
-    """
-    Identify one of the three France-local publishing slots.
-    The article window ends at the scheduled slot time, not the
-    actual GitHub Actions start time.
-    """
     slots = [
         (7, 0, "07:00"),
         (11, 30, "11:30"),
@@ -84,7 +79,6 @@ def determine_schedule_time(france_now):
         )
         elapsed = (france_now - slot_time).total_seconds()
 
-        # Accept GitHub Actions starting within 30 minutes after the slot.
         if 0 <= elapsed <= 1800:
             if slot_label == "07:00":
                 window_start = france_now.tzinfo.localize(
@@ -145,8 +139,6 @@ def get_best_article(window_start_ts, window_end_ts):
                     continue
 
                 published_ts = calendar.timegm(published)
-                # Half-open interval prevents the same boundary article
-                # from being eligible in two consecutive publishing slots.
                 if not (window_start_ts <= published_ts < window_end_ts):
                     continue
 
@@ -256,9 +248,9 @@ def wrap_words(text, font, draw, max_width):
 
 def add_news_text(image, headline, subtitle, accent_words):
     """
-    Render exact French text with enhanced font sizes, character drop-shadow 
-    (no square background boxes), and higher vertical positioning to protect 
-    the main subject / graphic objects in the image.
+    Render exact French text with enhanced font sizes, wider spread 
+    character drop-shadow (no square background boxes), and higher vertical 
+    positioning to protect the main subject / graphic objects in the image.
     """
     image = image.convert("RGB")
     draw = ImageDraw.Draw(image)
@@ -276,7 +268,7 @@ def add_news_text(image, headline, subtitle, accent_words):
         if word.strip()
     }
 
-    # Enhanced larger font sizing for full look and impact
+    # Larger headline font sizing
     headline_size = 68
     while headline_size >= 46:
         headline_font = ImageFont.truetype(bold_path, headline_size)
@@ -287,7 +279,7 @@ def add_news_text(image, headline, subtitle, accent_words):
 
     headline_lines = headline_lines[:4]
     
-    # Larger subtitle size
+    # Larger subtitle font size
     subtitle_font = ImageFont.truetype(regular_path, 32)
     subtitle_lines = wrap_words(subtitle, subtitle_font, draw, max_width)[:2]
 
@@ -299,8 +291,7 @@ def add_news_text(image, headline, subtitle, accent_words):
         + len(subtitle_lines) * subtitle_line_height
     )
 
-    # Positioned higher up on the image canvas to leave ample space and 
-    # prevent blocking central objects/characters.
+    # Positioned higher up on the image canvas
     y = max(image.height - total_height - 110, int(image.height * 0.45))
 
     for line in headline_lines:
@@ -310,8 +301,8 @@ def add_news_text(image, headline, subtitle, accent_words):
             normalized = word.strip(".,!?;:«»'’").lower()
             color = accent_color if normalized in accent_set else "#FFFFFF"
 
-            # Render smooth custom drop-shadow around fonts (no square box)
-            shadow_offset = 3
+            # Increased shadow offset range (-5 to +5) for a wider spread drop-shadow
+            shadow_offset = 5
             for dx in range(-shadow_offset, shadow_offset + 1):
                 for dy in range(-shadow_offset, shadow_offset + 1):
                     if dx != 0 or dy != 0:
@@ -337,8 +328,8 @@ def add_news_text(image, headline, subtitle, accent_words):
     y += 12
     for line in subtitle_lines:
         sub_text = " ".join(line)
-        # Drop shadow for subtitle as well
-        shadow_offset = 2
+        # Wider spread shadow for subtitle as well
+        shadow_offset = 3
         for dx in range(-shadow_offset, shadow_offset + 1):
             for dy in range(-shadow_offset, shadow_offset + 1):
                 if dx != 0 or dy != 0:
