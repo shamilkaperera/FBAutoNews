@@ -3,15 +3,10 @@ name: French News Auto Poster
 
 on:
   schedule:
-    # France summer time (CEST, UTC+2), run 5 minutes after each slot
-    - cron: '5 5 * * *'       # 07:05 France time
-    - cron: '35 9 * * *'      # 11:35 France time
-    - cron: '5 16 * * *'      # 18:05 France time
-
-    # France winter time (CET, UTC+1), run 5 minutes after each slot
-    - cron: '5 6 * * *'       # 07:05 France time
-    - cron: '35 10 * * *'     # 11:35 France time
-    - cron: '5 17 * * *'      # 18:05 France time
+    # France summer time (CEST, UTC+2)
+    - cron: '5 5 * * *'       # 07:05 France
+    - cron: '35 9 * * *'      # 11:35 France
+    - cron: '5 16 * * *'      # 18:05 France
 
   workflow_dispatch:
 
