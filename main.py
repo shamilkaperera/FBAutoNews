@@ -12,7 +12,7 @@ import feedparser
 import pytz
 from datetime import datetime, timedelta
 from io import BytesIO
-from PIL import Image, ImageOps, ImageDraw, ImageFont, ImageFilter
+from PIL import Image, ImageOps, ImageDraw, ImageFont
 from bs4 import BeautifulSoup
 from openai import OpenAI
 
@@ -39,7 +39,6 @@ TEXT_MODEL = "gpt-6-luna"
 TARGET_SIZE = (1086, 1448)
 ACCENT_COLORS = ["#FF3030", "#FFD400", "#FF9B45", "#39BFFF", "#70DB70"]
 POSTED_LOG_FILE = "posted_links.txt"
-LAST_RUN_SLOT_FILE = "last_run_slot.txt"
 FB_GRAPH_VERSION = os.environ.get("FB_GRAPH_VERSION", "v18.0")
 
 # --- DUPLICATE PREVENTION STORAGE ---
@@ -67,52 +66,36 @@ except Exception as e:
 def clean_html(raw_html):
     return re.sub(re.compile('<.*?>'), '', raw_html)
 
-# --- STRICT EXACT TIME SLOTS & LOOKBACK WINDOWS ---
-def get_execution_slot(france_now):
+def determine_schedule_time(france_now):
     """
-    Strict slots and lookback windows:
-    - 7:00 AM Slot (Acceptable 06:00 - 10:59): Look back Yesterday 18:00 (6 PM) -> Today 07:00 (7 AM)
-    - 11:30 AM Slot (Acceptable 11:00 - 16:59): Look back Today 07:00 (7 AM) -> Today 11:30 AM
-    - 6:00 PM Slot (Acceptable 17:00 - 23:59): Look back Today 11:30 AM -> Today 18:00 (6 PM)
+    Run only during the first 30 minutes after one of the three
+    France-local publishing slots. GitHub Actions should trigger
+    both UTC possibilities to account for daylight saving time.
     """
-    current_hour = france_now.hour
-    current_date_str = france_now.strftime("%Y-%m-%d")
-    france_tz = france_now.tzinfo
+    slots = [
+        (8, 0, 13),
+        (12, 30, 4.5),
+        (19, 0, 6.5),
+    ]
 
-    if 6 <= current_hour <= 10:
-        slot_id = f"{current_date_str}_07AM"
-        start_time = (france_now - timedelta(days=1)).replace(hour=18, minute=0, second=0, microsecond=0)
-        end_time = france_now.replace(hour=7, minute=0, second=0, microsecond=0)
+    for hour, minute, lookback_hours in slots:
+        slot_time = france_now.replace(
+            hour=hour, minute=minute, second=0, microsecond=0
+        )
+        elapsed = (france_now - slot_time).total_seconds()
 
-    elif 11 <= current_hour <= 16:
-        slot_id = f"{current_date_str}_1130AM"
-        start_time = france_now.replace(hour=7, minute=0, second=0, microsecond=0)
-        end_time = france_now.replace(hour=11, minute=30, second=0, microsecond=0)
+        if 0 <= elapsed <= 1800:
+            scheduled_time = france_now + timedelta(minutes=10)
+            utc_target = scheduled_time.astimezone(pytz.utc)
+            return int(utc_target.timestamp()), lookback_hours
 
-    elif 17 <= current_hour <= 23:
-        slot_id = f"{current_date_str}_06PM"
-        start_time = france_now.replace(hour=11, minute=30, second=0, microsecond=0)
-        end_time = france_now.replace(hour=18, minute=0, second=0, microsecond=0)
+    return None, None
 
-    else:
-        return None, None, None
-
-    window_start = france_tz.normalize(start_time)
-    window_end = france_tz.normalize(end_time)
-
-    return slot_id, window_start, window_end
-# --------------------------------------------------
-
-def get_best_article(window_start, window_end):
-    print(
-        f"Fetching France news published strictly between "
-        f"{window_start.strftime('%Y-%m-%d %H:%M %Z')} and "
-        f"{window_end.strftime('%Y-%m-%d %H:%M %Z')}...",
-        flush=True
-    )
+def get_best_article(lookback_hours):
+    print(f"Fetching and ranking France news for the last {lookback_hours} hours...", flush=True)
     candidates = []
-    start_ts = window_start.astimezone(pytz.utc).timestamp()
-    end_ts = window_end.astimezone(pytz.utc).timestamp()
+    current_time = time.time()
+    lookback_seconds = lookback_hours * 3600
     posted_links = load_posted_links()
     
     rss_feeds = [
@@ -133,8 +116,8 @@ def get_best_article(window_start, window_end):
                 if not published:
                     continue
 
-                pub_ts = calendar.timegm(published)
-                if pub_ts < start_ts or pub_ts > end_ts:
+                age_seconds = current_time - calendar.timegm(published)
+                if age_seconds < 0 or age_seconds > lookback_seconds:
                     continue
                 lower_link = link.lower()
                 if 'podcast' in lower_link or '/monde/' in lower_link or '/international/' in lower_link:
@@ -200,55 +183,16 @@ def get_person_reference(image_url):
         pil_image.save(buffer, format="JPEG", quality=95)
         buffer.seek(0)
         buffer.name = "article_reference.jpg"
-        print("Face detected in article image; identity is not independently verified.")
+        # Haar detection finds a face, but cannot verify that it is the named person.\n        print("Face detected in article image; identity is not independently verified.")
         return buffer
     except Exception as error:
         print("Reference image processing failed:", error)
         return None
 
 def parse_field(text, field):
-    fields = {
-        "POST", "HASHTAGS", "HEADLINE", "SUBTITLE", "VISUAL_TYPE",
-        "PERSON_NAME", "VISUAL_SCENE", "ACCENT_WORDS"
-    }
-    if field not in fields or not text:
-        return ""
-
-    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    collected = []
-    active = False
-
-    label_re = re.compile(
-        r"^\s*[*_`#>-]*\s*(POST|HASHTAGS|HEADLINE|SUBTITLE|VISUAL_TYPE|"
-        r"PERSON_NAME|VISUAL_SCENE|ACCENT_WORDS)"
-        r"(?:\s*:\s*[*_`]*|\s*[*_`]*\s*:\s*|\s*[*_`]*\s*)(.*)$",
-        re.IGNORECASE
-    )
-
-    for line in lines:
-        match = label_re.match(line)
-        if match:
-            current_label = match.group(1).upper()
-            if active and current_label != field:
-                break
-            if current_label == field:
-                active = True
-                inline_value = match.group(2).strip()
-                if inline_value:
-                    collected.append(inline_value)
-                continue
-            active = False
-        elif active:
-            collected.append(line)
-
-    return "\n".join(collected).strip().strip("`").strip()
-
-def format_post_paragraphs(post_text):
-    if not post_text:
-        return ""
-    cleaned = re.sub(r'(?:\s*#[\wÀ-ÿ-]+)+\s*$', '', post_text).strip()
-    paragraphs = [p.strip() for p in re.split(r'\n\s*\n|\n', cleaned) if p.strip()]
-    return "\n\n".join(paragraphs)
+    pattern = rf"(?ims)^\s*{re.escape(field)}\s*:\s*(.*?)(?=^\s*[A-Z_]+\s*:|\Z)"
+    match = re.search(pattern, text)
+    return match.group(1).strip() if match else ""
 
 def wrap_words(text, font, draw, max_width):
     words = text.split()
@@ -266,138 +210,76 @@ def wrap_words(text, font, draw, max_width):
     return lines
 
 def add_news_text(image, headline, subtitle, accent_words):
+    """
+    Render exact French text with Pillow rather than asking the image
+    model to spell it. Text is kept in the lower-left area.
+    """
     image = image.convert("RGB")
     draw = ImageDraw.Draw(image)
 
-    bold_candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed-Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    ]
-    bold_path = next((p for p in bold_candidates if os.path.exists(p)), None)
-    if not bold_path:
-        raise RuntimeError("Required DejaVu bold font is not installed.")
+    bold_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    regular_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 
-    scale = image.width / 1086.0
-    margin = int(62 * scale)
+    margin = 70
     max_width = image.width - margin * 2
-    accent_color = "#FFD400"
-
-    headline = re.sub(r"\s+", " ", headline).strip()
-    subtitle = re.sub(r"\s+", " ", subtitle).strip()
+    accent_color = random.choice(ACCENT_COLORS)
 
     accent_set = {
-        re.sub(r"^[^\wÀ-ÿ]+|[^\wÀ-ÿ]+$", "", word).lower()
-        for word in re.split(r"[,;]", accent_words or "")
+        word.strip(".,!?;:«»'’").lower()
+        for word in re.split(r"[,;]", accent_words)
         if word.strip()
     }
 
-    def wrap_text(text, font):
-        words = text.split()
-        lines = []
-        current = []
-        for word in words:
-            candidate = " ".join(current + [word])
-            if draw.textbbox((0, 0), candidate, font=font)[2] <= max_width:
-                current.append(word)
-            else:
-                if current:
-                    lines.append(current)
-                current = [word]
-        if current:
-            lines.append(current)
-        return lines
-
-    headline_font = None
-    headline_lines = []
-    headline_size = int(104 * scale)
-    min_headline_size = max(58, int(70 * scale))
-    max_headline_height = int(image.height * 0.43)
-
-    while headline_size >= min_headline_size:
-        candidate_font = ImageFont.truetype(bold_path, headline_size)
-        candidate_lines = wrap_text(headline, candidate_font)
-        line_height = int(headline_size * 1.00)
-        if (len(candidate_lines) <= 5 and
-                len(candidate_lines) * line_height <= max_headline_height):
-            headline_font = candidate_font
-            headline_lines = candidate_lines
+    # Reduce the headline font if necessary to keep the complete headline
+    # within the lower text area.
+    headline_size = 58
+    while headline_size >= 38:
+        headline_font = ImageFont.truetype(bold_path, headline_size)
+        headline_lines = wrap_words(headline, headline_font, draw, max_width)
+        if len(headline_lines) <= 4:
             break
-        headline_size -= max(1, int(2 * scale))
+        headline_size -= 2
 
-    if headline_font is None:
-        headline_font = ImageFont.truetype(bold_path, min_headline_size)
-        headline_lines = wrap_text(headline, headline_font)
+    headline_lines = headline_lines[:4]
+    subtitle_font = ImageFont.truetype(regular_path, 25)
+    subtitle_lines = wrap_words(subtitle, subtitle_font, draw, max_width)[:2]
 
-    subtitle_size = int(50 * scale)
-    subtitle_font = ImageFont.truetype(bold_path, subtitle_size)
-    subtitle_lines = wrap_text(subtitle, subtitle_font)
-
-    while len(subtitle_lines) > 2 and subtitle_size > int(38 * scale):
-        subtitle_size -= max(1, int(2 * scale))
-        subtitle_font = ImageFont.truetype(bold_path, subtitle_size)
-        subtitle_lines = wrap_text(subtitle, subtitle_font)
-
-    subtitle_lines = subtitle_lines[:3]
-
-    title_line_height = int(headline_size * 1.00)
-    subtitle_line_height = int(subtitle_size * 1.12)
-    gap = int(18 * scale)
-    bottom_margin = int(66 * scale)
+    headline_line_height = int(headline_size * 1.22)
+    subtitle_line_height = 34
     total_height = (
-        len(headline_lines) * title_line_height
-        + gap
+        len(headline_lines) * headline_line_height
+        + 14
         + len(subtitle_lines) * subtitle_line_height
     )
-    y = max(int(image.height * 0.48), image.height - total_height - bottom_margin)
 
-    def add_fading_text_halo(text, position, font, stroke_width, blur_radius, opacity):
-        nonlocal image
-        halo_mask = Image.new("L", image.size, 0)
-        halo_draw = ImageDraw.Draw(halo_mask)
-        halo_draw.text(
-            position, text, font=font,
-            fill=0, stroke_width=stroke_width, stroke_fill=255
-        )
-        halo_mask = halo_mask.filter(ImageFilter.GaussianBlur(blur_radius))
-        halo_mask = halo_mask.point(lambda value: int(value * opacity / 255))
-        black_layer = Image.new("RGB", image.size, (0, 0, 0))
-        image = Image.composite(black_layer, image, halo_mask)
+    # Reserve a bottom-left text block while keeping a little bottom margin.
+    y = max(image.height - total_height - 75, int(image.height * 0.58))
 
-    for line_words in headline_lines:
+    for line in headline_lines:
         x = margin
-        for word_index, word in enumerate(line_words):
-            token = word + (" " if word_index < len(line_words) - 1 else "")
-            normalized = re.sub(r"^[^\wÀ-ÿ]+|[^\wÀ-ÿ]+$", "", word).lower()
+        for word in line:
+            token = word + " "
+            normalized = word.strip(".,!?;:«»'’").lower()
             color = accent_color if normalized in accent_set else "#FFFFFF"
 
-            add_fading_text_halo(
-                token, (x, y), headline_font,
-                stroke_width=max(12, int(23 * scale)),
-                blur_radius=max(5, int(10 * scale)),
-                opacity=105
-            )
-            draw = ImageDraw.Draw(image)
             draw.text(
-                (x, y), token, font=headline_font, fill=color,
-                stroke_width=max(1, int(2 * scale)), stroke_fill=color
+                (x, y),
+                token,
+                font=headline_font,
+                fill=color,
+                stroke_width=0
             )
             x += draw.textbbox((0, 0), token, font=headline_font)[2]
-        y += title_line_height
 
-    y += gap
-    for line_words in subtitle_lines:
-        subtitle_text = " ".join(line_words)
-        add_fading_text_halo(
-            subtitle_text, (margin, y), subtitle_font,
-            stroke_width=max(9, int(17 * scale)),
-            blur_radius=max(4, int(8 * scale)),
-            opacity=90
-        )
-        draw = ImageDraw.Draw(image)
+        y += headline_line_height
+
+    y += 10
+    for line in subtitle_lines:
         draw.text(
-            (margin, y), subtitle_text, font=subtitle_font,
-            fill="#FFFFFF", stroke_width=max(1, int(1 * scale)),
-            stroke_fill="#FFFFFF"
+            (margin, y),
+            " ".join(line),
+            font=subtitle_font,
+            fill="#FFFFFF"
         )
         y += subtitle_line_height
 
@@ -405,12 +287,13 @@ def add_news_text(image, headline, subtitle, accent_words):
 
 def process_with_openai(article):
     print("Generating French post text and visual planning...", flush=True)
-
+    
     text_prompt = (
         f"You are a professional French senior news journalist. Read and analyze the news article content below:\n"
         f"Title: {article['title']}\n"
         f"Full Content: {article['full_text']}\n\n"
-        "Write a detailed, engaging, and professional Facebook post description in French, maintaining a high-end news editorial style (3 to 4 distinct short paragraphs of 1 to 2 sentences each, separated by a blank line so it is easy to read on social media, explaining context, facts, and impact). Do NOT put hashtags inside POST.\n\n"
+        "Write a detailed, engaging, and professional Facebook post in French, maintaining a high-end news editorial style (4 to 5 sentences long, explaining context, facts, and impact). "
+        "Include relevant professional hashtags at the end.\n\n"
         "VISUAL PLANNING RULES:\n"
         "Analyse the article and select the most appropriate visual direction.\n\n"
         "VISUAL_TYPE:\n"
@@ -424,8 +307,7 @@ def process_with_openai(article):
         "ACCENT_WORDS:\n"
         "Select 2–4 important words from the French headline for accent colouring.\n\n"
         "Provide output STRICTLY in this format, with no introductory or concluding chat:\n"
-        "POST:\n[Paragraph 1]\n\n[Paragraph 2]\n\n[Paragraph 3]\n\n"
-        "HASHTAGS:\n[4 to 6 relevant professional French hashtags on a single line, e.g. #Lyon #Éducation #Lycée #Justice #Actualité]\n\n"
+        "POST:\n[French Facebook post]\n\n"
         "HEADLINE:\n[French headline, maximum 14 words]\n\n"
         "SUBTITLE:\n[Short French subtitle]\n\n"
         "VISUAL_TYPE:\n[PERSON or CONCEPT]\n\n"
@@ -449,6 +331,7 @@ def process_with_openai(article):
 
 def generate_news_image(article_url, visual_type, visual_scene, person_name, headline, subtitle, accent_words):
     reference_image = None
+
     if visual_type.strip().upper() == "PERSON":
         article_image_url = extract_article_image(article_url)
         reference_image = get_person_reference(article_image_url)
@@ -474,7 +357,6 @@ def generate_news_image(article_url, visual_type, visual_scene, person_name, hea
     prompt = f"""
     Create a premium French news social-media graphic.
     FORMAT: Portrait 3:4 composition. Professional editorial news artwork.
-    COMPOSITION LAYOUT: Position the main subject, focal point, and core visual elements entirely within the UPPER and MIDDLE sections (top 70%) of the frame. Keep the LOWER 30% of the composition clear, dark, or uncluttered so text overlays do not cover any key objects.
     BACKGROUND: Solid pure black (#000000). No gradients, no textures, no particles.
     {subject_instruction}
     SYMBOLIC ELEMENT: {visual_scene}
@@ -510,6 +392,7 @@ def generate_news_image(article_url, visual_type, visual_scene, person_name, hea
         image_bytes = base64.b64decode(image_response.data[0].b64_json)
         image = Image.open(BytesIO(image_bytes)).convert("RGB")
 
+        # Correct 3:4 output without stretching using ImageOps.fit
         image = ImageOps.fit(
             image,
             TARGET_SIZE,
@@ -526,8 +409,7 @@ def generate_news_image(article_url, visual_type, visual_scene, person_name, hea
         print(f"CRITICAL Image Generation API Error: {e}", flush=True)
         return None
 
-# --- INSTANT PUBLISHING (NO SCHEDULING) ---
-def post_to_facebook(text, img_filename):
+def post_to_facebook(text, img_filename, schedule_timestamp):
     if not img_filename or not os.path.exists(img_filename):
         print("Aborting Facebook publication: Image file missing.", flush=True)
         return None
@@ -536,6 +418,12 @@ def post_to_facebook(text, img_filename):
         'message': text,
         'access_token': FB_ACCESS_TOKEN
     }
+    
+    if schedule_timestamp:
+        payload['published'] = 'false'
+        payload['scheduled_publish_time'] = schedule_timestamp
+    else:
+        payload['published'] = 'true'
             
     fb_url = f"https://graph.facebook.com/{FB_GRAPH_VERSION}/{FB_PAGE_ID}/photos"
     
@@ -554,7 +442,6 @@ def post_to_facebook(text, img_filename):
     except Exception as e:
         print(f"Facebook Network/API Exception: {e}", flush=True)
         return None
-# -------------------------------------------
 
 def run_system():
     france_tz = pytz.timezone('Europe/Paris')
@@ -564,23 +451,15 @@ def run_system():
     
     if is_manual_run:
         print("Manual Test Run detected! Will post immediately.", flush=True)
-        window_end = france_now
-        window_start = france_now - timedelta(hours=6)
-        slot_id = None 
+        lookback_hours = 6 
+        schedule_timestamp = None 
     else:
-        slot_id, window_start, window_end = get_execution_slot(france_now)
-        if slot_id is None:
-            print("Outside the target execution windows. Halting.")
+        schedule_timestamp, lookback_hours = determine_schedule_time(france_now)
+        if schedule_timestamp is None:
+            print("Outside the three France-local publishing windows. No post will be created.")
             return
-            
-        # Check tracking file to avoid duplicate posts in the same slot
-        if os.path.exists(LAST_RUN_SLOT_FILE):
-            with open(LAST_RUN_SLOT_FILE, "r") as f:
-                if f.read().strip() == slot_id:
-                    print(f"Slot '{slot_id}' already executed today! Halting to prevent duplicate post.", flush=True)
-                    return
     
-    article = get_best_article(window_start, window_end)
+    article = get_best_article(lookback_hours)
     if not article: 
         print("No eligible fresh articles found in this window.")
         return
@@ -594,39 +473,17 @@ def run_system():
     person_name = parse_field(ai_output, "PERSON_NAME")
     visual_scene = parse_field(ai_output, "VISUAL_SCENE")
     accent_words = parse_field(ai_output, "ACCENT_WORDS")
-    post_raw = parse_field(ai_output, "POST")
-    hashtags_raw = parse_field(ai_output, "HASHTAGS")
+    post = parse_field(ai_output, "POST")
     headline = parse_field(ai_output, "HEADLINE")
     subtitle = parse_field(ai_output, "SUBTITLE")
 
-    post_formatted = format_post_paragraphs(post_raw)
-    hashtags_clean = " ".join(re.findall(r'#[\wÀ-ÿ-]+', hashtags_raw)) or hashtags_raw.strip()
-
-    required_fields = {
-        "POST": post_formatted,
-        "HASHTAGS": hashtags_clean,
-        "HEADLINE": headline,
-        "SUBTITLE": subtitle,
-        "VISUAL_TYPE": visual_type,
-        "VISUAL_SCENE": visual_scene,
-        "ACCENT_WORDS": accent_words,
-    }
-    missing_fields = [name for name, value in required_fields.items() if not value.strip()]
-    if missing_fields:
-        print(
-            "Incomplete AI text response. Missing/unparsed fields: "
-            + ", ".join(missing_fields),
-            flush=True,
-        )
-        print("AI response (first 2500 characters) for diagnosis:", flush=True)
-        print(ai_output[:2500], flush=True)
+    if not all([post, headline, subtitle, visual_type, visual_scene, accent_words]):
+        print("Incomplete AI text response fields parsed. Halting securely.", flush=True)
         return
 
     if visual_type.upper() not in ("PERSON", "CONCEPT"):
         print("Invalid visual type returned by AI. Halting securely.", flush=True)
         return
-
-    facebook_message = f"{post_formatted}\n\n{hashtags_clean}"
 
     img_filename = generate_news_image(
         article_url=article['url'],
@@ -642,18 +499,16 @@ def run_system():
         print("Process halted: Could not generate a valid image poster.")
         return
 
-    print("Publishing selected news to Facebook IMMEDIATELY...")
+    if is_manual_run:
+        print("Publishing selected news to Facebook immediately...")
+    else:
+        print(f"Scheduling selected news to Facebook for Unix Time: {schedule_timestamp}")
         
-    fb_result = post_to_facebook(facebook_message, img_filename)
+    fb_result = post_to_facebook(post, img_filename, schedule_timestamp)
     
     if fb_result:
         print(f"FB Result Success: {fb_result}")
         save_posted_link(article['url'])
-        
-        # Save tracking data only on successful instant publish
-        if not is_manual_run and slot_id:
-            with open(LAST_RUN_SLOT_FILE, "w") as f:
-                f.write(slot_id)
     else:
         print("Publication failed at Facebook API level.")
     
@@ -662,3 +517,4 @@ def run_system():
 
 if __name__ == "__main__":
     run_system()
+
