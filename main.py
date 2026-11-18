@@ -1,4 +1,3 @@
-
 import os
 import re
 import cv2
@@ -73,9 +72,9 @@ def determine_schedule_time(france_now):
     Use CEST (UTC+2) only.
 
     Trigger windows:
-    - 07:05 CEST -> Yesterday 18:00 to Today 07:00
-    - 11:35 CEST -> Today 07:00 to Today 11:30
-    - 18:05 CEST -> Today 11:30 to Today 18:00
+- 07:05 CEST -> Yesterday 18:00 to Today 07:00
+- 11:35 CEST -> Today 07:00 to Today 11:30
+- 18:05 CEST -> Today 11:30 to Today 18:00
 
     Facebook publication happens immediately after image generation.
     No Facebook scheduled timestamp is used.
@@ -479,7 +478,11 @@ def process_with_openai(article):
         "- If VISUAL_TYPE is PERSON, provide the main person's name.\n"
         "- Otherwise write NONE.\n\n"
         "VISUAL_SCENE:\n"
-        "Describe one powerful, visually clear scene representing the actual news. For PERSON, describe the person and the relevant news context. For CONCEPT, describe a creative editorial visual without forcing a human character.\n\n"
+        "Describe one powerful, visually clear scene representing the actual news. For PERSON, describe the person and the relevant news context. "
+        "For CONCEPT, describe a creative editorial visual without forcing a human character. "
+        "CRITICAL: Avoid abstract weighing metaphors or measuring instruments (such as scales, balances, or rulers) "
+        "unless the news story is literally about weight, physics, or physical commerce. Instead, use architecture, "
+        "objects, documents, streets, or symbolic environments relevant to the story.\n\n"
         "ACCENT_WORDS:\n"
         "Select 2–4 important words from the French headline for accent colouring.\n\n"
         "Provide output STRICTLY in this format, with no introductory or concluding chat:\n"
